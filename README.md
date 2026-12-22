@@ -31,8 +31,8 @@ simulator has no camera, so the live preview is replaced by the app's "camera un
 - **Recovery**: segments left behind by an earlier session (crash, flat battery, app closed) are never deleted at launch.
   They are moved to `protected/`, and the HUD offers to save or delete them. Those that belong to a collision or manual
   save join it. While a clip cannot be read, or has lost its manifest and waits for a decision, the other segments stay
-  where they are, because they might be its. Segments you have deleted are never offered again, even if the file could not
-  be deleted at the time.
+  where they are, because they might be its. That also holds if the manifest is damaged only after it was read. Segments
+  you have deleted are never offered again, nor added to another clip, even if the file could not be deleted at the time.
 - **Incomplete clips**: if a segment of a save is gone, or its writer failed or got stuck, the rest stays protected. It
   is not saved as if it were everything: the HUD says that segments are missing, and offers to save the rest anyway or
   to delete it. A segment that comes late still joins its clip, which is then saved by itself, or is deleted if the clip
@@ -126,7 +126,9 @@ later than the last change of the file, because then the clock was set back.
 **What the user deletes stays deleted.** A writer may still be busy with a segment of a deleted clip, and a file may
 refuse to be deleted. Such segments are on a list, `deleted-segments.json` next to `segments/`, until their files are
 gone. When the writer is done, the file is deleted at once; the next launch deletes what is left on the list before it
-looks for footage.
+looks for footage. No clip waits for such a segment, and one whose manifest names it does not get it: there it counts as
+missing. The list is written before anything of the clip is deleted. If that fails, for example on a full disk, the clip
+stays as it is, and the HUD says that it could not be deleted.
 
 ## Permissions
 
@@ -229,8 +231,8 @@ docs/              screenshots captured by CI
 - A segment whose writer *fails* while the app keeps running (for example on a full disk) is lost. A clip saved while the
   gap is in the loop is reported as incomplete.
 - On a disk so full that not even `clip.json` can be written, a save waits (and the HUD says so) until there is space.
-- If neither a deleted segment's file can be deleted nor the list of deleted segments be written, the next launch offers that
-  segment again.
+- If a segment of the loop is discarded while its writer is stuck, or its file cannot be deleted, and the list of deleted
+  segments cannot be written either, the next launch may offer that segment again.
 - Footage of earlier sessions that is neither saved nor deleted accumulates and takes space.
 - Saving a clip is not continued while the app is suspended in the background; it is retried in the foreground.
 - No in-app clip browser; clips live in Photos. `Segment.isProtected` is a leftover and unused.

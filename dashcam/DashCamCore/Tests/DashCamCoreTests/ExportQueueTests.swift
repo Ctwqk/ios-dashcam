@@ -115,6 +115,29 @@ final class ExportQueueTests: XCTestCase {
         XCTAssertTrue(queue.waiting.isEmpty)
     }
 
+    /// Only its manifest is still to be written. That goes on by itself, and gives the user nothing to save.
+    func testAClipWithoutFilesIsPutInOrderButNeverOfferedForSaving() {
+        for trigger in [ClipMetadata.Trigger.recovered, .collision] {
+            var gone = clip("a", trigger)
+            gone.files = []
+            gone.missingFiles = ["seg_gone.mov"]
+            var queue = makeQueue([])
+            queue.update([gone], retrying: ["a"])
+            XCTAssertTrue(queue.savableIncomplete.isEmpty)
+            XCTAssertTrue(queue.recovered.isEmpty)
+            queue.approveIncomplete()
+            queue.approveRecovered()
+            XCTAssertEqual(queue.next(now: now)?.id, "a", "to be put in order")
+            queue.failed("a", .retryable, message: "full", now: now)
+            XCTAssertNil(queue.next(now: now))
+            XCTAssertNotNil(queue.nextRetry)
+            queue.update([gone])
+            XCTAssertNil(queue.next(now: .distantFuture))
+            XCTAssertNil(queue.nextRetry)
+            XCTAssertEqual(queue.incomplete.map(\.id), ["a"], "so that it can be deleted")
+        }
+    }
+
     func testAClipThatIsBeingPutInOrderNeedsNoDecision() {
         var lacking = clip("a")
         lacking.pendingFiles = ["seg_later.mov"]

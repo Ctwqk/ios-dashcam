@@ -56,7 +56,8 @@ final class LoopBufferManager: ObservableObject {
     /// Set from the failure of a writer until the next one starts: nothing is being recorded.
     private var gap: Segment?
     private var newestFinished = Date.distantPast
-    /// Unfinished segments the user has discarded, by file name.
+    /// Segments the user has discarded before their writers were done, by file name. They are not `unfinished` any more, so
+    /// that no clip can wait for them.
     private var unwanted: Set<String> = []
 
     /// The clips that unfinished segments belong to, by file name. The clip may have ended, or been deleted by the user,
@@ -186,6 +187,7 @@ final class LoopBufferManager: ObservableObject {
         lost.removeAll()
         let unfinishedNames = unfinished.map(\.filename).filter { claims[$0] == nil }
         unwanted.formUnion(unfinishedNames)
+        unfinished.removeAll { unwanted.contains($0.filename) }
         do {
             try tombstones.add(unfinishedNames)
         } catch {
@@ -235,7 +237,10 @@ final class LoopBufferManager: ObservableObject {
     /// loop cannot delete what it does not know.
     private func moveToOpenClip(through date: Date) {
         guard let clip = openClip else { return }
-        let awaited = unfinished.filter { $0.startTime <= date && claims[$0.filename] == nil }
+        // A segment keeps its claim if its clip is deleted, so it cannot get into another one, either.
+        let awaited = unfinished.filter {
+            $0.startTime <= date && claims[$0.filename] == nil && !unwanted.contains($0.filename)
+        }
         let missing = lost.filter { $0.startTime <= date }
         lost.removeAll { $0.startTime <= date }
 

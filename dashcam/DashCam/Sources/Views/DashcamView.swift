@@ -385,6 +385,9 @@ private struct FootageStatusView: View {
                     }
                 }
             }
+            if footage.hasUndeletedFootage {
+                row(Text("footage.deleteFailed")) {}
+            }
             if footage.isInaccessible {
                 row(Text("footage.inaccessible")) {
                     Button("footage.retry") { viewModel.retryExports() }

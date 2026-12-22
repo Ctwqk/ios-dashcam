@@ -18,6 +18,8 @@ struct FootageStatus: Equatable {
     var unreadableSegments = 0
     /// Whether there may be more, but it cannot be read at the moment.
     var isInaccessible = false
+    /// Whether there still is footage the user wanted to delete, because that failed.
+    var hasUndeletedFootage = false
 }
 
 /// What an attempt to save a clip led to.

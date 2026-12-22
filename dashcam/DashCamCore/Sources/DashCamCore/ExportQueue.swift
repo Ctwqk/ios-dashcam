@@ -36,8 +36,8 @@ public struct ExportQueue: Equatable, Sendable {
 
     // MARK: - Contents
 
-    /// Replaces the list with what is on disk now. Those in `retrying` are not as they should be, but nobody has to be
-    /// asked yet: `next(now:)` offers them, to be put in order instead of saved.
+    /// Replaces the list with what is on disk now. Those in `retrying` are not as they should be: `next(now:)` offers them,
+    /// to be put in order instead of saved, whether or not the user has been asked about them.
     public mutating func update(_ clips: [ProtectedClip], retrying: Set<String> = []) {
         self.clips = clips
         self.retrying = retrying
@@ -60,7 +60,7 @@ public struct ExportQueue: Equatable, Sendable {
 
     /// A clip of which nothing is here stays where it is: it would wait to be saved forever.
     private mutating func approve(_ clips: [ProtectedClip]) {
-        for clip in clips where canBeSaved(clip) {
+        for clip in clips where hasFootage(clip) {
             approved.insert(clip.id)
             attempts[clip.id] = nil
         }
@@ -85,7 +85,7 @@ public struct ExportQueue: Equatable, Sendable {
     }
 
     /// Those of the incomplete clips of which there is something to save.
-    public var savableIncomplete: [ProtectedClip] { incomplete.filter(canBeSaved) }
+    public var savableIncomplete: [ProtectedClip] { incomplete.filter(hasFootage) }
 
     public var unreadable: [ProtectedClip] {
         clips.filter { !isFinished($0) && isUnreadable($0) }
@@ -103,10 +103,9 @@ public struct ExportQueue: Equatable, Sendable {
 
     // MARK: - Exporting
 
-    /// The oldest clip that may be exported at `now`.
+    /// The oldest clip that may be exported, or put in order, at `now`.
     public func next(now: Date) -> ProtectedClip? {
-        waiting.first { clip in
-            guard !open.contains(clip.id), canBeSaved(clip) else { return false }
+        candidates.first { clip in
             guard let attempt = attempts[clip.id] else { return true }
             return attempt.failure == .retryable && attempt.retryDate <= now
         }
@@ -114,8 +113,8 @@ public struct ExportQueue: Equatable, Sendable {
 
     /// When `next(now:)` will offer a failed clip again on its own.
     public var nextRetry: Date? {
-        waiting.compactMap { clip in
-            guard !open.contains(clip.id), let attempt = attempts[clip.id], attempt.failure == .retryable else { return nil }
+        candidates.compactMap { clip in
+            guard let attempt = attempts[clip.id], attempt.failure == .retryable else { return nil }
             return attempt.retryDate
         }.min()
     }
@@ -156,14 +155,22 @@ public struct ExportQueue: Equatable, Sendable {
 
     // MARK: - Private
 
+    /// Clips there is something to do for without asking the user (again).
+    private var candidates: [ProtectedClip] {
+        clips.filter {
+            guard !isFinished($0), !isUnreadable($0), !open.contains($0.id) else { return false }
+            return retrying.contains($0.id) || (!$0.files.isEmpty && !needsApproval($0))
+        }
+    }
+
     private func isFinished(_ clip: ProtectedClip) -> Bool { finished.contains(clip.id) }
     private func isUnreadable(_ clip: ProtectedClip) -> Bool { attempts[clip.id]?.failure == .unreadable }
-    private func isRecovered(_ clip: ProtectedClip) -> Bool {
-        clip.trigger == .recovered && !(clip.files.isEmpty && clip.pendingFiles.isEmpty)
-    }
-    private func canBeSaved(_ clip: ProtectedClip) -> Bool { !clip.files.isEmpty || retrying.contains(clip.id) }
+    private func isRecovered(_ clip: ProtectedClip) -> Bool { clip.trigger == .recovered && hasFootage(clip) }
+    /// Whether there is a file to save, or one that only has to be moved first. A manifest that still has to be written is
+    /// no reason to offer the user a clip without either.
+    private func hasFootage(_ clip: ProtectedClip) -> Bool { !clip.files.isEmpty || !clip.pendingFiles.isEmpty }
     private func needsApproval(_ clip: ProtectedClip) -> Bool {
-        guard !approved.contains(clip.id) || !canBeSaved(clip) else { return false }
+        guard !approved.contains(clip.id) || !hasFootage(clip) else { return false }
         if clip.trigger == .recovered { return true }
         return !clip.isComplete && !open.contains(clip.id) && !retrying.contains(clip.id)
     }

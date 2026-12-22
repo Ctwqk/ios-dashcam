@@ -24,6 +24,14 @@ public struct SegmentTombstones: Sendable {
         try update { $0.formUnion(names) }
     }
 
+    /// The files belong to somebody after all. Does nothing to them.
+    func withdraw(_ names: [String]) throws {
+        try update { $0.subtract(names) }
+    }
+
+    /// The names on the list. Throws if it cannot be read right now.
+    func names() throws -> Set<String> { try read() }
+
     /// Deletes the files of segments that no writer is busy with any more. They are gone when this returns. If it throws,
     /// those that are not are on the list, unless that could not be written, either.
     public func delete(_ names: [String]) throws {

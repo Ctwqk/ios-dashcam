@@ -332,7 +332,8 @@ final class FileProtectionManager: ObservableObject {
             emptyClips: footage.incompleteClips - footage.savableIncompleteClips,
             recoveredSegments: footage.recoveredSegments,
             unreadableSegments: footage.unreadableSegments,
-            isInaccessible: footage.isInaccessible
+            isInaccessible: footage.isInaccessible,
+            hasUndeletedFootage: footage.hasUndeletedClips
         )
     }
 

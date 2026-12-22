@@ -38,8 +38,13 @@ public struct ProtectedFootage: Sendable {
         var isRecorded = true
         /// Whether it is from an earlier session, and its pending segments have not been looked for yet.
         var isUnresolved = false
-        /// Whether its manifest was lost in an earlier session. Then segments elsewhere may be its without anybody knowing.
-        var isOwnerUnknown = false
+        /// Whether its manifest was lost or damaged when it was read last.
+        var isManifestLost = false
+        /// Whether the user has decided about the clip, or it was saved, since its manifest was lost.
+        var isSettled = false
+
+        /// Whether segments elsewhere may be its without anybody knowing.
+        var isOwnerUnknown: Bool { isManifestLost && !isSettled }
 
         var isRetrying: Bool { !backlog.isEmpty || !isRecorded }
 
@@ -65,6 +70,10 @@ public struct ProtectedFootage: Sendable {
             clip.update(found: found?.files ?? [])
             // Without it, the next launch could not tell whether the clip is complete.
             if isManifestLost, clip.isSealed || isOpen { isRecorded = false }
+            // Only a manifest that makes sense again proves that this is over.
+            guard found != nil else { return }
+            self.isManifestLost = isManifestLost
+            if !isManifestLost { isSettled = false }
         }
     }
 
@@ -73,6 +82,7 @@ public struct ProtectedFootage: Sendable {
     private let incompleteMessage: String
     private var queue: ExportQueue
     private var entries: [String: Entry] = [:]
+    private var undeleted: Set<String> = []
 
     /// Where an earlier session left segments, and those of them that may belong to a clip that cannot be read right now.
     private var leftoverDirectory: URL?
@@ -80,8 +90,11 @@ public struct ProtectedFootage: Sendable {
     /// Clips that could not be read last time, whether they were known before or not.
     private var unreadable: Set<String> = []
     private var isStoreUnreadable = false
-    /// Whether some of the clips, or all, could not be read last time.
-    public var isInaccessible: Bool { isStoreUnreadable || !unreadable.isEmpty }
+    /// Segments the user had deleted before this launch, or has since. Clips may still ask for them.
+    private var deleted: Set<String> = []
+    private var isDeletedUnreadable = false
+    /// Whether some of the clips, or all, or the list of deleted segments could not be read last time.
+    public var isInaccessible: Bool { isStoreUnreadable || !unreadable.isEmpty || isDeletedUnreadable }
     private var accessFailures = 0
     private var accessRetry: Date?
 
@@ -108,6 +121,8 @@ public struct ProtectedFootage: Sendable {
     public var recoveredSegments: Int {
         queue.recovered.reduce(0) { $0 + $1.files.count + $1.pendingFiles.count }
     }
+    /// Whether the user wanted to delete a clip that is still here because that failed.
+    public var hasUndeletedClips: Bool { !undeleted.isDisjoint(with: entries.keys) }
     public var unreadableSegments: Int { queue.unreadable.reduce(0) { $0 + $1.files.count } }
 
     /// `nil` if there is no such clip (any more).
@@ -126,13 +141,15 @@ public struct ProtectedFootage: Sendable {
     /// Segments that a clip is waiting for join that clip. While a clip cannot be read, or has lost its manifest, the
     /// others might be its. They stay where they are until that is known, or the user has decided about the clip.
     ///
-    /// Segments the user has deleted are no footage, even if their files are still there.
+    /// Segments the user has deleted are no footage, even if their files are still there, or a clip is waiting for them.
     @discardableResult
     public mutating func recoverSegments(from directory: URL, now: Date) throws -> Int {
         let before = segmentsOnDisk
         leftoverDirectory = directory
         let found = Result {
-            let deleted = try tombstones(for: directory).purge()
+            // Before their files are gone, and they are not on the list any more.
+            try readDeleted(for: directory)
+            _ = try tombstones(for: directory).purge()
             return try store.videoFiles(in: directory).filter { !deleted.contains($0.lastPathComponent) }
         }
         leftovers = (try? found.get()) ?? []
@@ -192,6 +209,8 @@ public struct ProtectedFootage: Sendable {
     /// The clip to save now. Clips with segments that were not moved yet get them first, or have to wait again.
     public mutating func next(now: Date) -> ProtectedClip? {
         if needsResolving, accessRetry ?? .distantPast <= now { resolve(now: now) }
+        // Putting a clip in order may tell whose the other segments are not.
+        defer { recoverLeftovers(now: now) }
         var tried: Set<String> = []
         while let clip = queue.next(now: now) {
             guard entries[clip.id]?.isRetrying == true else { return clip }
@@ -214,10 +233,16 @@ public struct ProtectedFootage: Sendable {
     }
 
     /// The user wants the recovered footage in Photos.
-    public mutating func approveRecovered() { queue.approveRecovered() }
+    public mutating func approveRecovered() {
+        undeleted.subtract(queue.recovered.map(\.id))
+        queue.approveRecovered()
+    }
 
     /// The user wants what there is of the incomplete clips in Photos.
-    public mutating func approveIncomplete() { queue.approveIncomplete() }
+    public mutating func approveIncomplete() {
+        undeleted.subtract(queue.savableIncomplete.map(\.id))
+        queue.approveIncomplete()
+    }
 
     /// `files` of `clip`, as offered by `next(now:)`, are in Photos: deletes them, and nothing else. With `unreadable`, the
     /// other files of the clip cannot be played; they stay until the user discards them. If deleting fails, the files are
@@ -238,7 +263,7 @@ public struct ProtectedFootage: Sendable {
             queue.succeeded(clip.id)
         }
         entries[clip.id]?.clip = rest
-        entries[clip.id]?.isOwnerUnknown = false
+        entries[clip.id]?.isSettled = true
         let removal = Result { try store.remove(files, from: current, accepting: clip.missingFiles) }
         reload()
         recoverLeftovers(now: now)
@@ -253,7 +278,8 @@ public struct ProtectedFootage: Sendable {
     // MARK: - Discarding (only on the user's request)
 
     // What a writer is still working on goes, too. If the writer finishes it after all, `add` returns `false`. Until then it
-    // is among the `SegmentTombstones`, in case the app is killed.
+    // is among the `SegmentTombstones`, in case the app is killed. A clip that cannot be deleted stays, and can be deleted
+    // another time.
 
     public mutating func discardRecovered(now: Date) throws { try discard(queue.recovered, now: now) }
     public mutating func discardIncomplete(now: Date) throws { try discard(queue.incomplete, now: now) }
@@ -288,7 +314,7 @@ public struct ProtectedFootage: Sendable {
     private mutating func resolve(now: Date) {
         _ = try? store.adoptLooseFiles()
         reload()
-        if let directory = leftoverDirectory {
+        if let directory = leftoverDirectory, (try? readDeleted(for: directory)) != nil {
             // One by one, because archiving reads the clips again: one that could not be read before may turn up only then.
             // As long as it cannot be read, it stays unresolved.
             while let id = entries.filter({ $0.value.isUnresolved && isReadable($0.key) }).keys.min(),
@@ -300,7 +326,9 @@ public struct ProtectedFootage: Sendable {
                     clip.pendingFiles.contains($0) || clip.awaitedFiles.contains($0) && !here.contains($0)
                 }
                 guard !elsewhere.isEmpty else { continue }
-                entries[id]?.backlog = elsewhere.map(directory.appendingPathComponent)
+                // What the user has deleted is never moved. The clip lacks it, as if the file were gone already.
+                for name in elsewhere where deleted.contains(name) { entries[id]?.clip.miss(name) }
+                entries[id]?.backlog = elsewhere.filter { !deleted.contains($0) }.map(directory.appendingPathComponent)
                 leftovers.removeAll { elsewhere.contains($0.lastPathComponent) }
                 archive(id, now: now)
             }
@@ -322,26 +350,45 @@ public struct ProtectedFootage: Sendable {
         _ = keep(entry, now: now)
     }
 
+    /// Finds out which segments the user has deleted. A clip can get none from elsewhere while that is unknown.
+    private mutating func readDeleted(for directory: URL) throws {
+        isDeletedUnreadable = true
+        deleted.formUnion(try tombstones(for: directory).names())
+        isDeletedUnreadable = false
+    }
+
+    /// The names of what a writer is still working on are on disk before anything of the clip goes. Afterwards nothing
+    /// else would tell the next launch that the user does not want them. If they cannot be written, the clip stays as it is.
+    private mutating func discard(_ clip: ProtectedClip) throws {
+        let entry = entries[clip.id]
+        let recordings = entry?.recordings ?? []
+        let list = recordings.first.map { tombstones(for: $0.deletingLastPathComponent()) }
+        try list?.add(recordings.map(\.lastPathComponent))
+        do {
+            let elsewhere = clip.pendingFiles + clip.awaitedFiles
+            let files = (entry?.backlog ?? []) + recordings
+                + elsewhere.compactMap { leftoverDirectory?.appendingPathComponent($0) }
+            for file in files where FileManager.default.fileExists(atPath: file.path) {
+                try FileManager.default.removeItem(at: file)
+            }
+            leftovers.removeAll { elsewhere.contains($0.lastPathComponent) }
+            try store.discard(clip)
+        } catch {
+            // The clip is still there, and waits for them. If this fails, the next launch counts them as missing.
+            try? list?.withdraw(recordings.map(\.lastPathComponent))
+            throw error
+        }
+        entries[clip.id] = nil
+    }
+
     /// Goes on with the other clips if one cannot be deleted.
     private mutating func discard(_ discarded: [ProtectedClip], now: Date) throws {
         var firstError: Error?
         for clip in discarded {
             do {
-                let entry = entries[clip.id]
-                let elsewhere = clip.pendingFiles + clip.awaitedFiles
-                let files = (entry?.backlog ?? []) + (entry?.recordings ?? [])
-                    + elsewhere.compactMap { leftoverDirectory?.appendingPathComponent($0) }
-                for file in files where FileManager.default.fileExists(atPath: file.path) {
-                    try FileManager.default.removeItem(at: file)
-                }
-                leftovers.removeAll { elsewhere.contains($0.lastPathComponent) }
-                entries[clip.id]?.backlog = []
-                try store.discard(clip)
-                entries[clip.id] = nil
-                if let recordings = entry?.recordings, let directory = recordings.first?.deletingLastPathComponent() {
-                    try tombstones(for: directory).add(recordings.map(\.lastPathComponent))
-                }
+                try discard(clip)
             } catch {
+                undeleted.insert(clip.id)
                 firstError = firstError ?? error
             }
         }
@@ -368,7 +415,7 @@ public struct ProtectedFootage: Sendable {
             }
             for clip in listing.clips where entries[clip.id] == nil {
                 entries[clip.id] = Entry(
-                    clip: clip, isUnresolved: true, isOwnerUnknown: listing.unrecorded.contains(clip.id)
+                    clip: clip, isUnresolved: true, isManifestLost: listing.unrecorded.contains(clip.id)
                 )
             }
         } else {

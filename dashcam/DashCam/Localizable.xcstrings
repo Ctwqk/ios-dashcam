@@ -372,6 +372,22 @@
         }
       }
     },
+    "footage.deleteFailed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The footage could not be deleted. Free up some space and try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "录像未能删除，请清理存储空间后重试"
+          }
+        }
+      }
+    },
     "footage.deleteMessage" : {
       "localizations" : {
         "en" : {
