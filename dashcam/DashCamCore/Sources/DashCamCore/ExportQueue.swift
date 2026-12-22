@@ -151,9 +151,10 @@ public struct ExportQueue: Equatable, Sendable {
     /// Forgets the failures of a clip because their cause is gone.
     public mutating func reset(_ id: String) { attempts[id] = nil }
 
-    /// The clip was saved, but there is, or will be, more of it. What the user said was about what there was.
+    /// The clip was saved, but there is, or will be, more of it. What the user said was about what there was. If it still has
+    /// to be put in order, that is tried again when it is due.
     public mutating func reopen(_ id: String) {
-        attempts[id] = nil
+        if !retrying.contains(id) || attempts[id]?.failure != .retryable { attempts[id] = nil }
         approved.remove(id)
         finished.remove(id)
     }

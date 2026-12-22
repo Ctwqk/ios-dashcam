@@ -65,6 +65,9 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
     /// Whether more footage may still come.
     var isWaiting: Bool { !pendingFiles.isEmpty || !awaitedFiles.isEmpty }
 
+    /// Segments that belong to the clip, but are not here (yet), so nobody has looked at them.
+    var filesElsewhere: [String] { (pendingFiles + awaitedFiles).filter { !isHere($0) } }
+
     /// Whether there is footage in it, or some may still come, or the user has to be told that some is gone.
     var isWorthKeeping: Bool { !files.isEmpty || isWaiting || !missingFiles.isEmpty }
 

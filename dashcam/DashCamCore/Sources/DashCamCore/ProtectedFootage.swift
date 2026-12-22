@@ -16,15 +16,6 @@ import Foundation
 /// What is known here about a clip counts more than its manifest, which may be damaged. The other way round it is only
 /// after a relaunch, and if the manifest could not be used then, but can be later.
 public struct ProtectedFootage: Sendable {
-    public enum Condition: Equatable, Sendable {
-        /// Nothing is missing (so far, if the clip is still open).
-        case complete
-        /// Something could not be moved or written, and will be tried again.
-        case retrying
-        /// Segments are missing, and only a late one could change that.
-        case incomplete
-    }
-
     /// Its `deleted` are the segments the user had deleted before this launch, or has since. Clips may still ask for them, or
     /// even have them.
     private var store: ProtectedClipStore
@@ -82,11 +73,7 @@ public struct ProtectedFootage: Sendable {
     public var unreadableSegments: Int { queue.unreadable.reduce(0) { $0 + $1.files.count } }
 
     /// `nil` if there is no such clip (any more).
-    public func condition(of id: String) -> Condition? {
-        guard let entry = entries[id] else { return nil }
-        if entry.isRetrying { return .retrying }
-        return entry.clip.hasEverything && (entry.isOpen || entry.clip.isSealed) ? .complete : .incomplete
-    }
+    public func condition(of id: String) -> Condition? { entries[id]?.condition }
 
     // MARK: - Protecting
 
@@ -212,8 +199,9 @@ public struct ProtectedFootage: Sendable {
     }
 
     /// `files` of `clip`, as offered by `next(now:)`, are in Photos: deletes them, and nothing else. With `unreadable`, the
-    /// other files of the clip cannot be played; they stay until the user discards them. If deleting fails, the files are
-    /// still not saved a second time. Without it, other files of the clip are still to be saved.
+    /// other files of `clip` cannot be played; they stay until the user discards them, which is possible once that is all
+    /// there is of it. If deleting fails, the files are still not saved a second time. Without it, other files of the clip
+    /// are still to be saved.
     public mutating func saved(_ files: [URL], of clip: ProtectedClip, unreadable message: String?, now: Date) throws {
         // Its manifest may have come back in the meantime. Then there may be more of the clip than what was saved.
         if let entry = entries[clip.id], entry.isGuessed || entry.isUnresolved { takeOverManifests(now: now) }
@@ -221,19 +209,18 @@ public struct ProtectedFootage: Sendable {
         let current = entries[clip.id]?.clip ?? clip
         var rest = current
         rest.markSaved(files, accepting: clip.missingFiles)
-        if current.files.contains(where: { !clip.files.contains($0) }) {
-            // A late segment joined the clip while it was being saved.
-            queue.reopen(clip.id)
-        } else if let message {
-            queue.failed(clip.id, .unreadable, message: message, now: now)
-        } else if rest.isWaiting || (rest.files.isEmpty && rest.isWorthKeeping) {
-            // More may come, or something has gone missing that the user did not know of.
+        entries[clip.id]?.clip = rest
+        entries[clip.id]?.isSettled = true
+        let hasNewFiles = current.files.contains { !clip.files.contains($0) }
+        if let message {
+            reject(clip.files.filter { !files.contains($0) }, of: clip.id, message: message, now: now)
+        } else if hasNewFiles || rest.isWaiting || (rest.files.isEmpty && rest.isWorthKeeping) {
+            // A late segment joined the clip while it was being saved, or more may come, or something has gone missing that
+            // the user did not know of.
             queue.reopen(clip.id)
         } else if rest.files.isEmpty {
             queue.succeeded(clip.id)
         }
-        entries[clip.id]?.clip = rest
-        entries[clip.id]?.isSettled = true
         let removal = Result { try store.remove(files, from: current, accepting: clip.missingFiles, isGuessed: isGuessed) }
         reload()
         recoverLeftovers(now: now)
@@ -241,7 +228,12 @@ public struct ProtectedFootage: Sendable {
     }
 
     public mutating func failed(_ clip: ProtectedClip, _ failure: ExportQueue.Failure, message: String, now: Date) {
-        queue.failed(clip.id, failure, message: message, now: now)
+        if failure == .unreadable {
+            takeOverManifests(now: now)
+            reject(clip.files, of: clip.id, message: message, now: now)
+        } else {
+            queue.failed(clip.id, failure, message: message, now: now)
+        }
         reload()
     }
 
@@ -255,11 +247,25 @@ public struct ProtectedFootage: Sendable {
     public mutating func discardIncomplete(now: Date) throws { try discard(queue.incomplete, now: now) }
     public mutating func discardUndeleted(now: Date) throws { try discard(queue.undeleted, now: now) }
     public mutating func discardFailed(now: Date) throws { try discard(queue.failed, now: now) }
-    public mutating func discardUnreadable(now: Date) throws { try discard(queue.unreadable, now: now) }
+    public mutating func discardUnreadable(now: Date) throws {
+        // If a manifest is back that names more of a clip, that has to be looked at first.
+        takeOverManifests(now: now)
+        try discard(queue.unreadable, now: now)
+    }
 
     // MARK: - Private
 
     private var segmentsOnDisk: Int { entries.values.reduce(0) { $0 + $1.clip.files.count } }
+
+    /// These files cannot be played. If there is, or will be, more of the clip, that is still to be saved.
+    private mutating func reject(_ files: [URL], of id: String, message: String, now: Date) {
+        entries[id]?.unplayable.formUnion(files.map(\.lastPathComponent))
+        if entries[id]?.isUnplayable == false {
+            queue.reopen(id)
+        } else {
+            queue.failed(id, .unreadable, message: message, now: now)
+        }
+    }
 
     /// Brings the clip's directory and manifest in line with what is known here, as far as possible at the moment.
     private mutating func archive(_ id: String, now: Date) {
@@ -460,10 +466,10 @@ public struct ProtectedFootage: Sendable {
                 }
             }
             for id in entries.keys where isReadable(id) {
-                let wasGuessed = entries[id]?.isGuessed == true
+                let known = entries[id]
                 entries[id]?.update(found: found[id], isManifestLost: listing.unrecorded.contains(id))
                 // What was saved, or what the user said, was only about what there was without the manifest.
-                if wasGuessed, let entry = entries[id], !entry.isGuessed, !entry.clip.savedFiles.isEmpty { queue.reopen(id) }
+                if let known, entries[id]?.hasMore(than: known, except: store.deleted) == true { queue.reopen(id) }
                 if found[id] == nil, let entry = entries[id], !entry.isOpen, !entry.clip.isWorthKeeping { entries[id] = nil }
             }
             for clip in listing.clips where entries[clip.id] == nil {
@@ -488,5 +494,7 @@ public struct ProtectedFootage: Sendable {
                 $0.value.isUnresolved || $0.value.isFromEarlierSession && isDeletedUnreadable
             }.keys)
         )
+        // Otherwise it would never get the rest, and the user would delete that together with what cannot be played.
+        for clip in queue.unreadable where entries[clip.id]?.isUnplayable == false { queue.reopen(clip.id) }
     }
 }

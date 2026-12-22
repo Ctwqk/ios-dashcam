@@ -400,9 +400,11 @@ public struct ProtectedClipStore: Sendable {
     }
 
     /// `nil` if there is no footage in the directory, none is expected and none is missing; throws if that cannot be told.
+    /// Without a usable manifest that is not certain as long as a deleted segment is there because it cannot be deleted.
     private func load(_ clipDirectory: URL, _ record: Record) throws -> ProtectedClip? {
         let manifest = record.manifest
-        let found = inRecordingOrder(try segments(in: clipDirectory))
+        let videos = try videoFiles(in: clipDirectory)
+        let found = inRecordingOrder(videos.filter { !deleted.contains($0.lastPathComponent) })
         let name = clipDirectory.lastPathComponent
         var clip = ProtectedClip(
             id: name,
@@ -423,6 +425,7 @@ public struct ProtectedClipStore: Sendable {
         clip.update(found: found.files)
         // The manifest comes before the first segment. If it is damaged, there may be some in the loop's directory.
         if case .damaged = record { return clip }
+        if case .none = record, !videos.isEmpty { return clip }
         return clip.isWorthKeeping ? clip : nil
     }
 

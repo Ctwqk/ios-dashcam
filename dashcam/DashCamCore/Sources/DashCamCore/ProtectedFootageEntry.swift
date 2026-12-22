@@ -1,6 +1,15 @@
 import Foundation
 
 extension ProtectedFootage {
+    public enum Condition: Equatable, Sendable {
+        /// Nothing is missing (so far, if the clip is still open).
+        case complete
+        /// Something could not be moved or written, and will be tried again.
+        case retrying
+        /// Segments are missing, and only a late one could change that.
+        case incomplete
+    }
+
     /// What `ProtectedFootage` knows about one clip.
     struct Entry: Sendable {
         var clip: ProtectedClip
@@ -28,11 +37,33 @@ extension ProtectedFootage {
         var isSettled = false
         /// Whether the manifest knows if the user has tried to delete the clip.
         var isNoted = true
+        /// The names of those of its files that turned out not to be playable.
+        var unplayable: Set<String> = []
 
         /// Whether segments elsewhere may be its without anybody knowing.
         var isOwnerUnknown: Bool { isManifestLost && !isSettled }
 
         var isRetrying: Bool { !backlog.isEmpty || !isRecorded }
+
+        var condition: Condition {
+            if isRetrying { return .retrying }
+            return clip.hasEverything && (isOpen || clip.isSealed) ? .complete : .incomplete
+        }
+
+        /// Whether nothing of the clip can be played, as far as it is not saved or missing. That is only certain if all its
+        /// segments are here, and none has joined them since they were looked at.
+        var isUnplayable: Bool {
+            backlog.isEmpty && clip.filesElsewhere.isEmpty
+                && clip.files.allSatisfy { unplayable.contains($0.lastPathComponent) }
+        }
+
+        /// Whether a part of it is saved, and its manifest is back since it was `known`, and names segments nobody knew of
+        /// then. The manifest that is written because a part was saved does not.
+        func hasMore(than known: Entry, except deleted: Set<String>) -> Bool {
+            known.isGuessed && !isGuessed && !clip.savedFiles.isEmpty && clip.expectedFiles.contains {
+                !known.clip.expectedFiles.contains($0) && !clip.savedFiles.contains($0) && !deleted.contains($0)
+            }
+        }
 
         mutating func add(_ parts: [ClipPart]) {
             for part in parts {

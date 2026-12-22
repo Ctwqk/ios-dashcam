@@ -247,16 +247,7 @@ final class UncertainFootageTests: XCTestCase {
             defer { directories.remove() }
             let files = [Segment(), Segment()].map { directories.segments.appendingPathComponent($0.filename) }
             for file in files { try Data([1]).write(to: file) }
-            let metadata = ClipMetadata(trigger: .collision, startDate: Date(), segmentCount: 2, duration: 1)
-            let id = try XCTUnwrap(makeProtection(directories) { _ in }.protect(
-                [.file(files[0]), .awaited(files[1])], metadata: metadata, location: nil, isOpen: false
-            ))
-            let manifest = directories.protected.appendingPathComponent(id).appendingPathComponent("clip.json")
-            var json = try XCTUnwrap(
-                try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any]
-            )
-            for other in ["pending", "awaited"] { json[other] = other == key ? [files[1].lastPathComponent] : [] }
-            try Data("{".utf8).write(to: manifest)
+            let (manifest, content) = try makeClip(of: files, lastIs: key, directories)
 
             let photos = SlowPhotos()
             let protection = FileProtectionManager(
@@ -266,11 +257,12 @@ final class UncertainFootageTests: XCTestCase {
             protection.recoverSegments(from: directories.segments)
             protection.saveIncomplete()
             await waitUntil { photos.isBusy }
-            try JSONSerialization.data(withJSONObject: json).write(to: manifest)
+            try content.write(to: manifest)
             photos.finish()
             if key == "awaited" {
                 await waitUntil { protection.status == FootageStatus(incompleteClips: 1) }
                 XCTAssertEqual(photos.saved, [files[0].lastPathComponent])
+                let id = manifest.deletingLastPathComponent().lastPathComponent
                 XCTAssertEqual(try protectedClips(directories).map(\.id), [id])
                 XCTAssertEqual(try protectedNames(directories), [files[1].lastPathComponent])
                 protection.saveIncomplete()
@@ -390,6 +382,102 @@ final class UncertainFootageTests: XCTestCase {
         let list = directories.root.appendingPathComponent("deleted-segments.json")
         guard FileManager.default.fileExists(atPath: list.path) else { return [] }
         return try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: list))
+    }
+}
+
+// MARK: - Clips of which only a part is saved
+
+extension UncertainFootageTests {
+    /// While Photos is busy with the first segment, the manifest is back and names the third one, which cannot be moved right
+    /// now. The second one cannot be played.
+    @MainActor
+    func testASegmentThatWasNotLookedAtIsNotDeletedWithADamagedOne() async throws {
+        for key in ["pending", "awaited"] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let files = [Segment(), Segment(), Segment()].map { directories.segments.appendingPathComponent($0.filename) }
+            for file in files { try Data([1]).write(to: file) }
+            let names = files.map(\.lastPathComponent)
+            let (manifest, content) = try makeClip(of: files, lastIs: key, directories)
+
+            let photos = SlowPhotos()
+            let faults = Faults()
+            let protection = FileProtectionManager(
+                directory: directories.protected, exportDirectory: directories.exports,
+                backoff: RetryBackoff(base: 3600, cap: 3600), fileSystem: makeFileSystem(faults),
+                inspect: { $0.lastPathComponent != names[1] }, saveToPhotos: { file, _, _ in await photos.save(file) }
+            )
+            protection.recoverSegments(from: directories.segments)
+            protection.saveIncomplete()
+            await waitUntil { photos.isBusy }
+            faults.isMovingBlocked = true
+            try content.write(to: manifest)
+            photos.finish()
+            await waitUntil { photos.saved == [names[0]] && !protection.status.isExporting }
+            XCTAssertEqual(protection.status.waitingClips, 1)
+            XCTAssertNotNil(protection.status.waitingReason)
+            XCTAssertEqual(protection.status.unreadableSegments, 0)
+            protection.discardUnreadable()
+            XCTAssertEqual(videoFiles(in: directories.segments), [names[2]])
+            XCTAssertEqual(try protectedNames(directories), [names[1]])
+
+            faults.isMovingBlocked = false
+            protection.retryExports()
+            if key == "awaited" {
+                XCTAssertEqual(protection.status, FootageStatus(incompleteClips: 1))
+                protection.saveIncomplete()
+            }
+            await waitUntil { protection.status == FootageStatus(unreadableSegments: 1) }
+            XCTAssertEqual(photos.saved, [names[0], names[2]])
+            XCTAssertEqual(try protectedNames(directories), [names[1]])
+            protection.discardUnreadable()
+            XCTAssertEqual(protection.status, FootageStatus())
+            XCTAssertEqual(videoFiles(in: directories.root), [])
+        }
+    }
+
+    /// Without a manifest, the segments of an earlier version are saved one by one. The user has said so once.
+    @MainActor
+    func testTheRestOfAClipWithoutAManifestNeedsNoSecondDecision() async throws {
+        for (damage, isPlayable) in [("{", true), ("{", false), (nil, true), (nil, false)] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let names = ["seg_20260319_142355_AB12CD34.mov", "seg_20260319_142455_AB12CD35.mov"]
+            let clip = directories.protected.appendingPathComponent("dashcam_collision_20260319_142355")
+            try FileManager.default.createDirectory(at: clip, withIntermediateDirectories: true)
+            for name in names { try Data([1]).write(to: clip.appendingPathComponent(name)) }
+            if let damage { try Data(damage.utf8).write(to: clip.appendingPathComponent("clip.json")) }
+            var attempts: [String] = []
+            let protection = FileProtectionManager(
+                directory: directories.protected, exportDirectory: directories.exports,
+                backoff: RetryBackoff(base: 0.1, cap: 0.1), inspect: { isPlayable || $0.lastPathComponent != names[1] },
+                saveToPhotos: { file, _, _ in
+                    attempts.append(file.lastPathComponent)
+                    if attempts.count == 2 { throw FileProtectionManager.SaveError.photosSaveFailed }
+                }
+            )
+            protection.recoverSegments(from: directories.segments)
+            XCTAssertEqual(protection.status.incompleteClips + protection.status.recoveredSegments, 1)
+            protection.saveIncomplete()
+            await waitUntil { protection.status == FootageStatus(unreadableSegments: isPlayable ? 0 : 1) }
+            XCTAssertEqual(attempts, isPlayable ? [names[0], names[1], names[1]] : [names[0]])
+            XCTAssertEqual(videoFiles(in: directories.root), isPlayable ? [] : [names[1]])
+        }
+    }
+
+    /// A clip with a damaged manifest, and the content that names the last file, which is not in the clip, under `key`.
+    @MainActor
+    private func makeClip(of files: [URL], lastIs key: String, _ directories: FootageDirectories) throws -> (URL, Data) {
+        let metadata = ClipMetadata(trigger: .collision, startDate: Date(), segmentCount: files.count, duration: 1)
+        let id = try XCTUnwrap(makeProtection(directories) { _ in }.protect(
+            files.dropLast().map(ClipPart.file) + files.suffix(1).map(ClipPart.awaited),
+            metadata: metadata, location: nil, isOpen: false
+        ))
+        let manifest = directories.protected.appendingPathComponent(id).appendingPathComponent("clip.json")
+        var json = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any])
+        for other in ["pending", "awaited"] { json[other] = other == key ? files.suffix(1).map(\.lastPathComponent) : [] }
+        try Data("{".utf8).write(to: manifest)
+        return (manifest, try JSONSerialization.data(withJSONObject: json))
     }
 }
 
