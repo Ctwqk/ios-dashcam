@@ -40,7 +40,8 @@ public struct ExportQueue: Equatable, Sendable {
 
     /// Replaces the list with what is on disk now. Those in `retrying` are not as they should be: `next(now:)` offers them,
     /// to be put in order instead of saved, whether or not the user has been asked about them. Those in `unverified` may have
-    /// files in them that must not be saved, so they are kept back.
+    /// files in them that must not be saved, or lack some that are elsewhere, so they are kept back, whatever the user has
+    /// said about them.
     public mutating func update(
         _ clips: [ProtectedClip], retrying: Set<String> = [], unverified: Set<String> = []
     ) {
@@ -154,6 +155,7 @@ public struct ExportQueue: Equatable, Sendable {
     public mutating func reopen(_ id: String) {
         attempts[id] = nil
         approved.remove(id)
+        finished.remove(id)
     }
 
     /// Offers every failed clip again right away (the app came to the foreground, or the user tapped Retry).

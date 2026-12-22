@@ -13,8 +13,13 @@ extension ProtectedFootage {
         var isOpen = false
         /// Whether the manifest says the same as `clip`.
         var isRecorded = true
-        /// Whether it is from an earlier session, and its pending segments have not been looked for yet.
+        /// Whether its footage is from an earlier session, so that segments the user had deleted may be among it.
+        var isFromEarlierSession = false
+        /// Whether it is from an earlier session, and has not been put in order since: while its directory and the list of
+        /// deleted segments could both be read. Segments of it may be elsewhere, and deleted ones may be in it.
         var isUnresolved = false
+        /// Whether it was read before it was known that some of its files are deleted, and could not be read again since.
+        var isOutdated = false
         /// Whether its manifest never could be used so far, so that nothing is known but what is in its directory.
         var isGuessed = false
         /// Whether its manifest was lost or damaged when it was read last.
@@ -46,6 +51,25 @@ extension ProtectedFootage {
             }
         }
 
+        /// The user has deleted these, whatever was known of the clip before the list could be read.
+        mutating func delete(_ names: Set<String>) {
+            for name in clip.files.map(\.lastPathComponent) where names.contains(name) {
+                clip.delete(name)
+                // Unless something is known here that the manifest does not say, that is better read again.
+                if isUnresolved, !isRetrying { isOutdated = true }
+            }
+        }
+
+        /// Forgets what was read before the list of deleted segments, but not what the user has said.
+        mutating func replace(with found: ProtectedClip, isManifestLost: Bool) {
+            let isUndeleted = clip.isUndeleted || found.isUndeleted
+            clip = found
+            clip.isUndeleted = isUndeleted
+            isOutdated = false
+            isGuessed = isManifestLost
+            self.isManifestLost = isManifestLost
+        }
+
         /// `found` is the clip as it is on disk, or `nil` if there is no footage in its directory.
         mutating func update(found: ProtectedClip?, isManifestLost: Bool) {
             if isGuessed, !isManifestLost, let found { return complete(from: found) }
@@ -58,11 +82,12 @@ extension ProtectedFootage {
             if !isManifestLost { isSettled = false }
         }
 
-        /// Its manifest is back, and may name segments elsewhere. Nothing there is nobody's before they have been looked for.
+        /// Its manifest is back, and may name segments elsewhere, or deleted ones. Nothing there is nobody's, and the clip is
+        /// not saved, before they have been looked for.
         private mutating func complete(from found: ProtectedClip) {
             clip.complete(from: found)
             if clip != found { isRecorded = false }
-            if clip.isWaiting { isUnresolved = true }
+            isUnresolved = true
             isGuessed = false
             isManifestLost = false
             isSettled = false

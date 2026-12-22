@@ -130,7 +130,13 @@ gone. That includes a segment whose writer is stuck for so long that the loop ha
 into the loop. When the writer is done, the file is deleted at once; the next launch deletes what is left on the list. No
 clip waits for such a segment, and one whose manifest names it does not get it: there it counts as missing. If an earlier
 version has moved it into a clip already, it is deleted there, and stays on the list until the manifest says that it is
-missing. While the list cannot be read, clips of an earlier session are not saved.
+missing. If a clip has no usable manifest, the whole list stays, because that manifest may name any of the segments.
+
+**Nothing of an earlier session is saved before it is in order.** That takes the list of deleted segments and the clip's
+directory: deleted segments are removed from the clip, and it gets those its manifest names. While the list cannot be read,
+or makes no sense, such clips wait, even if the user wants to save them. A damaged list is never replaced by a new one. A
+manifest may be readable again at any time, also while Photos is busy with what there was of the clip: then the clip stays,
+with the segments that were not saved yet.
 
 The list is written before anything of a clip is deleted. If that fails, for example on a full disk, the clip stays as it
 is, and the HUD says that it could not be deleted. It still gets a segment that comes late, but it is not saved by itself
@@ -241,6 +247,7 @@ docs/              screenshots captured by CI
 - On a disk so full that not even `clip.json` can be written, a save waits (and the HUD says so) until there is space.
 - If a segment of the loop is discarded while its writer is stuck, or its file cannot be deleted, and the list of deleted
   segments cannot be written either, the next launch may offer that segment again.
+- If `deleted-segments.json` is damaged for good, footage of earlier sessions can only be deleted, not saved from the app.
 - Footage of earlier sessions that is neither saved nor deleted accumulates and takes space.
 - Saving a clip is not continued while the app is suspended in the background; it is retried in the foreground.
 - No in-app clip browser; clips live in Photos. `Segment.isProtected` is a leftover and unused.

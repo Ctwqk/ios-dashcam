@@ -39,7 +39,10 @@ public struct ProtectedFootage: Sendable {
     /// Clips that could not be read last time, whether they were known before or not.
     private var unreadable: Set<String> = []
     private var isStoreUnreadable = false
-    private var isDeletedUnreadable = false
+    private enum DeletedList { case read, damaged, unreadable }
+    /// The list of deleted segments, when it was read last.
+    private var deletedList = DeletedList.read
+    private var isDeletedUnreadable: Bool { deletedList != .read }
     /// Files on the list of deleted segments that a clip waits for after all, because it could not be deleted. The list could
     /// not be changed back yet.
     private var wronglyDeleted: Set<URL> = []
@@ -95,13 +98,14 @@ public struct ProtectedFootage: Sendable {
     /// others might be its. They stay where they are until that is known, or the user has decided about the clip.
     ///
     /// Segments the user has deleted are no footage, even if their files are still there, or a clip is waiting for them, or
-    /// has got them from an earlier version. They stay on the list until no clip has or names them any more.
+    /// has got them from an earlier version. They stay on the list until no clip has or names them any more. If the list is
+    /// damaged, they are offered again rather than lose others, but nothing of an earlier session is saved without it.
     @discardableResult
     public mutating func recoverSegments(from directory: URL, now: Date) throws -> Int {
         let before = segmentsOnDisk
         leftoverDirectory = directory
         let found = Result {
-            try readDeleted(for: directory)
+            do { try readDeleted(for: directory) } catch is SegmentTombstones.Damaged {}
             return try store.videoFiles(in: directory).filter { !store.deleted.contains($0.lastPathComponent) }
         }
         leftovers = (try? found.get()) ?? []
@@ -164,8 +168,9 @@ public struct ProtectedFootage: Sendable {
     public mutating func next(now: Date) -> ProtectedClip? {
         withdrawTombstones()
         for id in entries.keys { note(id) }
+        checkDeleted(now: now)
         // The user may have decided about what there is of it, but there may be more.
-        if entries.values.contains(where: \.isGuessed) { reload() }
+        takeOverManifests(now: now)
         if needsResolving, accessRetry ?? .distantPast <= now { resolve(now: now) }
         // Putting a clip in order may tell whose the other segments are not.
         defer { recoverLeftovers(now: now) }
@@ -181,7 +186,8 @@ public struct ProtectedFootage: Sendable {
 
     /// When `next(now:)` is worth asking again.
     public var nextRetry: Date? {
-        [queue.nextRetry, needsResolving ? accessRetry ?? .distantPast : nil].compactMap { $0 }.min()
+        let resolving = isResolvable ? .distantPast : needsResolving ? accessRetry ?? .distantPast : nil
+        return [queue.nextRetry, resolving].compactMap { $0 }.min()
     }
 
     /// Makes everything that failed due right away.
@@ -209,6 +215,9 @@ public struct ProtectedFootage: Sendable {
     /// other files of the clip cannot be played; they stay until the user discards them. If deleting fails, the files are
     /// still not saved a second time. Without it, other files of the clip are still to be saved.
     public mutating func saved(_ files: [URL], of clip: ProtectedClip, unreadable message: String?, now: Date) throws {
+        // Its manifest may have come back in the meantime. Then there may be more of the clip than what was saved.
+        if let entry = entries[clip.id], entry.isGuessed || entry.isUnresolved { takeOverManifests(now: now) }
+        let isGuessed = entries[clip.id]?.isGuessed == true
         let current = entries[clip.id]?.clip ?? clip
         var rest = current
         rest.markSaved(files, accepting: clip.missingFiles)
@@ -225,7 +234,7 @@ public struct ProtectedFootage: Sendable {
         }
         entries[clip.id]?.clip = rest
         entries[clip.id]?.isSettled = true
-        let removal = Result { try store.remove(files, from: current, accepting: clip.missingFiles) }
+        let removal = Result { try store.remove(files, from: current, accepting: clip.missingFiles, isGuessed: isGuessed) }
         reload()
         recoverLeftovers(now: now)
         try removal.get()
@@ -273,15 +282,34 @@ public struct ProtectedFootage: Sendable {
         isInaccessible || (leftoverDirectory != nil && entries.values.contains(where: \.isUnresolved))
     }
 
+    /// Whether there is a clip that can be put in order right now, whatever else cannot be read.
+    private var isResolvable: Bool {
+        leftoverDirectory != nil && !isDeletedUnreadable
+            && entries.contains { $0.value.isUnresolved && isReadable($0.key) }
+    }
+
+    /// If a manifest is back that could not be used so far, its clip gets the segments it names.
+    private mutating func takeOverManifests(now: Date) {
+        if entries.values.contains(where: \.isGuessed) { reload() }
+        // This is no attempt to read what could not be read.
+        if isResolvable { resolve(now: now, isRetry: false) }
+    }
+
+    /// Nothing of an earlier session is saved if the list of deleted segments cannot be read (any more).
+    private mutating func checkDeleted(now: Date) {
+        guard let directory = leftoverDirectory, !isDeletedUnreadable,
+              entries.values.contains(where: \.isFromEarlierSession) else { return }
+        let known = store.deleted
+        try? readDeleted(for: directory)
+        if isDeletedUnreadable || store.deleted != known { resolve(now: now, isRetry: false) }
+    }
+
     /// Finds out whose the segments of an earlier session are, as far as the clips can be read.
-    private mutating func resolve(now: Date) {
+    private mutating func resolve(now: Date, isRetry: Bool = true) {
         _ = try? store.adoptLooseFiles()
         let isListRead = leftoverDirectory.map { (try? readDeleted(for: $0)) != nil } ?? false
         store.removeDeleted()
-        // What was read before the list may count deleted segments among its own, so it is read again.
-        for (id, entry) in entries where entry.isUnresolved && isReadable(id) {
-            if entry.clip.files.contains(where: { store.deleted.contains($0.lastPathComponent) }) { entries[id] = nil }
-        }
+        leftovers.removeAll { store.deleted.contains($0.lastPathComponent) }
         reload()
         if let directory = leftoverDirectory, isListRead {
             // One by one, because archiving reads the clips again: one that could not be read before may turn up only then.
@@ -296,25 +324,35 @@ public struct ProtectedFootage: Sendable {
                 }
                 guard !elsewhere.isEmpty else { continue }
                 // What the user has deleted is never moved. The clip lacks it, as if the file were gone already.
-                for name in elsewhere where store.deleted.contains(name) { entries[id]?.clip.miss(name) }
+                for name in elsewhere where store.deleted.contains(name) { entries[id]?.clip.delete(name) }
                 entries[id]?.backlog = elsewhere.filter { !store.deleted.contains($0) }
                     .map(directory.appendingPathComponent)
                 leftovers.removeAll { elsewhere.contains($0.lastPathComponent) }
                 archive(id, now: now)
             }
         }
-        accessFailures = isInaccessible ? accessFailures + 1 : 0
-        accessRetry = isInaccessible ? now.addingTimeInterval(backoff.delay(afterFailures: accessFailures)) : nil
+        if !isInaccessible {
+            accessFailures = 0
+            accessRetry = nil
+        } else if isRetry || accessRetry == nil {
+            accessFailures += 1
+            accessRetry = now.addingTimeInterval(backoff.delay(afterFailures: accessFailures))
+        }
+        updateQueue()
         recoverLeftovers(now: now)
     }
 
     /// Makes a clip of the segments of an earlier session that belong to none, but only once that is certain.
     private mutating func recoverLeftovers(now: Date) {
-        guard !leftovers.isEmpty, !isInaccessible,
+        guard !leftovers.isEmpty, !isStoreUnreadable, unreadable.isEmpty, deletedList != .unreadable,
               !entries.values.contains(where: { $0.isUnresolved || $0.isOwnerUnknown }) else { return }
         let files = store.inRecordingOrder(leftovers)
         leftovers = []
-        var entry = Entry(clip: store.newClip(store.recoveredMetadata(of: files.files), location: nil))
+        // Without the list, deleted segments may be among them.
+        var entry = Entry(
+            clip: store.newClip(store.recoveredMetadata(of: files.files), location: nil),
+            isFromEarlierSession: true, isUnresolved: isDeletedUnreadable
+        )
         entry.clip.hasKnownOrder = files.isCertain
         entry.add(files.files.map(ClipPart.file))
         _ = keep(entry, now: now)
@@ -323,10 +361,14 @@ public struct ProtectedFootage: Sendable {
     /// Finds out which segments the user has deleted. While that is unknown, no clip can get one from elsewhere, and those of
     /// an earlier session are not saved, because they may have some.
     private mutating func readDeleted(for directory: URL) throws {
-        isDeletedUnreadable = true
-        let names = try tombstones(for: directory).names()
-        store.deleted.formUnion(names.subtracting(wronglyDeleted.map(\.lastPathComponent)))
-        isDeletedUnreadable = false
+        do {
+            let names = try tombstones(for: directory).names()
+            store.deleted.formUnion(names.subtracting(wronglyDeleted.map(\.lastPathComponent)))
+            deletedList = .read
+        } catch {
+            deletedList = error is SegmentTombstones.Damaged ? .damaged : .unreadable
+            throw error
+        }
     }
 
     private mutating func withdrawTombstones() {
@@ -402,29 +444,49 @@ public struct ProtectedFootage: Sendable {
 
     private func isReadable(_ id: String) -> Bool { !isStoreUnreadable && !unreadable.contains(id) }
 
-    /// Reads the clips from disk again. One that cannot be read right now is not gone: it stays as it was known last.
+    /// Reads the clips from disk again. One that cannot be read right now is not gone: it stays as it was known last, but
+    /// without what the user has deleted.
     private mutating func reload() {
+        for id in entries.keys { entries[id]?.delete(store.deleted) }
         if let listing = try? store.list() {
             isStoreUnreadable = false
             unreadable = Set(listing.unreadable)
             let found = Dictionary(uniqueKeysWithValues: listing.clips.map { ($0.id, $0) })
+            for (id, entry) in entries where entry.isOutdated && isReadable(id) {
+                if let clip = found[id] {
+                    entries[id]?.replace(with: clip, isManifestLost: listing.unrecorded.contains(id))
+                } else {
+                    entries[id] = nil
+                }
+            }
             for id in entries.keys where isReadable(id) {
+                let wasGuessed = entries[id]?.isGuessed == true
                 entries[id]?.update(found: found[id], isManifestLost: listing.unrecorded.contains(id))
+                // What was saved, or what the user said, was only about what there was without the manifest.
+                if wasGuessed, let entry = entries[id], !entry.isGuessed, !entry.clip.savedFiles.isEmpty { queue.reopen(id) }
                 if found[id] == nil, let entry = entries[id], !entry.isOpen, !entry.clip.isWorthKeeping { entries[id] = nil }
             }
             for clip in listing.clips where entries[clip.id] == nil {
                 let isManifestLost = listing.unrecorded.contains(clip.id)
                 entries[clip.id] = Entry(
-                    clip: clip, isUnresolved: true, isGuessed: isManifestLost, isManifestLost: isManifestLost
+                    clip: clip, isFromEarlierSession: true, isUnresolved: true,
+                    isGuessed: isManifestLost, isManifestLost: isManifestLost
                 )
             }
         } else {
             isStoreUnreadable = true
         }
+        updateQueue()
+    }
+
+    /// Before `recoverSegments(from:now:)` nobody knows where to look for anything, so it does not keep clips back yet.
+    private mutating func updateQueue() {
         queue.update(
             entries.values.map(\.clip).sorted { ($0.startDate, $0.id) < ($1.startDate, $1.id) },
             retrying: Set(entries.filter(\.value.isRetrying).keys),
-            unverified: isDeletedUnreadable ? Set(entries.filter(\.value.isUnresolved).keys) : []
+            unverified: leftoverDirectory == nil ? [] : Set(entries.filter {
+                $0.value.isUnresolved || $0.value.isFromEarlierSession && isDeletedUnreadable
+            }.keys)
         )
     }
 }

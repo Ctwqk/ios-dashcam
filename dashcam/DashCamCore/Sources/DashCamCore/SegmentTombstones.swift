@@ -8,6 +8,9 @@ import Foundation
 ///
 /// Every method reads the list again, so any number of values can share it, on one thread.
 public struct SegmentTombstones: Sendable {
+    /// The list is there, but makes no sense. Nobody can tell what was on it.
+    struct Damaged: Error {}
+
     static let filename = "deleted-segments.json"
 
     private let loopDirectory: URL
@@ -29,7 +32,7 @@ public struct SegmentTombstones: Sendable {
         try update { $0.subtract(names) }
     }
 
-    /// The names on the list. Throws if it cannot be read right now.
+    /// The names on the list. Throws if it cannot be read right now, and `Damaged` if that will not help.
     func names() throws -> Set<String> { try read() }
 
     /// Deletes the files of segments that no writer is busy with any more. They are gone when this returns. If it throws,
@@ -79,10 +82,12 @@ public struct SegmentTombstones: Sendable {
         return lstat(file(name).path, &info) != 0 && errno == ENOENT
     }
 
-    /// A damaged list tells nothing. Then it is better to offer deleted footage again than to lose any other.
+    /// Only without a list, or with a valid one that is empty, nothing is deleted. A damaged one is never replaced, either:
+    /// after that nobody would know any more that something is missing on it.
     private func read() throws -> Set<String> {
         guard let data = try fileSystem.readIfPresent(list) else { return [] }
-        return (try? JSONDecoder().decode(Set<String>.self, from: data)) ?? []
+        guard let names = try? JSONDecoder().decode(Set<String>.self, from: data) else { throw Damaged() }
+        return names
     }
 
     private func update(_ change: (inout Set<String>) -> Void) throws {

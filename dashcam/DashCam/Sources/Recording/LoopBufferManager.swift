@@ -80,19 +80,21 @@ final class LoopBufferManager: ObservableObject {
     private var openClip: OpenClip?
 
     /// Background queue for all file I/O (delete, create directory, etc.)
-    private let ioQueue = DispatchQueue(label: "com.dashcam.loopbuffer.io", qos: .utility)
+    private let ioQueue: DispatchQueue
 
     init(
         config: DashcamConfig,
         directory: URL = LoopBufferManager.segmentsDirectory,
         storagePolicy: StoragePolicy = StoragePolicy(),
-        fileSystem: ClipFileSystem = .live
+        fileSystem: ClipFileSystem = .live,
+        ioQueue: DispatchQueue = DispatchQueue(label: "com.dashcam.loopbuffer.io", qos: .utility)
     ) {
         self.buffer = LoopBuffer(maxSegments: config.maxSegments)
         self.configuredMaxSegments = config.maxSegments
         self.directory = directory
         self.storagePolicy = storagePolicy
         self.fileSystem = fileSystem
+        self.ioQueue = ioQueue
         self.tombstones = SegmentTombstones(loopDirectory: directory, fileSystem: fileSystem)
 
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

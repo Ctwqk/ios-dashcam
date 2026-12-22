@@ -254,16 +254,26 @@ public struct ProtectedClipStore: Sendable {
     /// Deletes the given files of a clip once they are safe elsewhere, and its directory when nothing else is in it or
     /// missing, apart from the missing segments in `accepted`. Any other file stays, and so does the directory if it cannot
     /// be read.
-    public func remove(_ files: [URL], from clip: ProtectedClip, accepting accepted: [String] = []) throws {
+    ///
+    /// With `isGuessed`, `clip` is only what was found without a manifest. If there may be a usable one by now, that stays,
+    /// too: it may be all that names some segments.
+    public func remove(
+        _ files: [URL], from clip: ProtectedClip, accepting accepted: [String] = [], isGuessed: Bool = false
+    ) throws {
         guard fileManager.fileExists(atPath: clip.directory.path) else { return }
+        let isReplaceable = Result {
+            guard isGuessed, try readManifest(in: clip.directory).manifest != nil else { return }
+            throw CocoaError(.fileWriteFileExists)
+        }
         var clip = clip
         clip.markSaved(files, accepting: accepted)
         // First, so that they are neither saved again nor reported missing if the app is killed now. On a full disk this
         // can fail, but then the files have to go all the more.
-        let record = Result { try write(clip) }
+        let record = isReplaceable.flatMap { Result { try write(clip) } }
         for file in files where fileManager.fileExists(atPath: file.path) {
             try fileManager.removeItem(at: file)
         }
+        try isReplaceable.get()
         if try holdsNoFootage(clip.directory), !clip.isWorthKeeping {
             removeManifestAndDirectory(clip.directory)
         } else {
@@ -287,14 +297,19 @@ public struct ProtectedClipStore: Sendable {
     }
 
     /// The deleted segments whose files are still in the store, or that a manifest does not list as missing yet. All of them
-    /// if that cannot be told right now.
+    /// if that cannot be told right now, or if a clip has no usable manifest: should that come back, it may name any of them.
     func deletedInUse() -> Set<String> {
         do {
             let directories = try clipDirectories()
             guard directories.unreadable.isEmpty else { return deleted }
             return try directories.readable.reduce(into: Set<String>()) { names, clipDirectory in
                 names.formUnion(try fileSystem.contents(clipDirectory).map(\.lastPathComponent))
-                names.formUnion(try readManifest(in: clipDirectory).manifest?.unsettled ?? [])
+                let record = try readManifest(in: clipDirectory)
+                if let manifest = record.manifest {
+                    names.formUnion(manifest.unsettled)
+                } else if try load(clipDirectory, record) != nil {
+                    names.formUnion(deleted)
+                }
             }.intersection(deleted)
         } catch {
             return deleted
@@ -326,7 +341,7 @@ public struct ProtectedClipStore: Sendable {
         let record = try readManifest(in: clipDirectory)
         if let manifest = record.manifest, !manifest.unsettled.isDisjoint(with: deleted),
            var clip = try load(clipDirectory, record) {
-            for name in clip.expectedFiles where deleted.contains(name) { clip.miss(name) }
+            for name in clip.expectedFiles where deleted.contains(name) { clip.delete(name) }
             try? write(clip)
         }
         let files = try fileSystem.contents(clipDirectory).filter { deleted.contains($0.lastPathComponent) }

@@ -2,9 +2,6 @@ import XCTest
 @testable import DashCamCore
 
 final class SegmentTombstonesTests: FootageTestCase {
-    private var tombstones: SegmentTombstones { SegmentTombstones(loopDirectory: loop, fileSystem: makeFileSystem()) }
-    private var list: URL { root.appendingPathComponent(SegmentTombstones.filename) }
-
     func testADeletedFileIsGoneAtOnceAndLeavesNoTombstone() throws {
         let files = try writeSegments(3)
         try tombstones.add(names([files[0]]))
@@ -60,5 +57,25 @@ final class SegmentTombstonesTests: FootageTestCase {
         var footage = makeFootage()
         try footage.recoverSegments(from: loop, now: time(0))
         XCTAssertEqual(footage.recoveredSegments, 2)
+    }
+
+    /// Nobody would know any more that names are missing on it.
+    func testADamagedListIsNeitherEmptyNorReplaced() throws {
+        let files = try writeSegments(2)
+        for damage in ["{", "", "{}", "[1]"] {
+            try Data(damage.utf8).write(to: list)
+            XCTAssertThrowsError(try tombstones.names())
+            XCTAssertThrowsError(try tombstones.add(["seg_other.mov"]))
+            XCTAssertThrowsError(try tombstones.withdraw(names(files)))
+            XCTAssertThrowsError(try tombstones.purge())
+            XCTAssertEqual(try Data(contentsOf: list), Data(damage.utf8))
+        }
+        XCTAssertThrowsError(try tombstones.delete(names([files[0]])))
+        XCTAssertEqual(try contents(of: loop), names([files[1]]), "deleted all the same")
+
+        try Data("[]".utf8).write(to: list)
+        XCTAssertEqual(try tombstones.names(), [])
+        try FileManager.default.removeItem(at: list)
+        XCTAssertEqual(try tombstones.names(), [])
     }
 }

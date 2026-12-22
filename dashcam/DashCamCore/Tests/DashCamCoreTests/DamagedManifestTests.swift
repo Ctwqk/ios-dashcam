@@ -147,18 +147,6 @@ final class DamagedManifestTests: FootageTestCase {
         XCTAssertEqual(names(try reloaded(id).files), names([files[1], files[2]]), "deleted, or at least not saved again")
     }
 
-    /// A clip whose second segment could not be moved so far, or is not finished, and its manifest.
-    private func makeClip(_ files: [URL], isAwaited: Bool) throws -> (id: String, manifest: Data) {
-        var footage = makeFootage()
-        faults.unmovable = Set(names([files[1]]))
-        defer { faults.unmovable = [] }
-        let id = try XCTUnwrap(footage.protect(
-            files.map { isAwaited && $0 == files[1] ? .awaited($0) : .file($0) },
-            metadata: metadata(), location: nil, now: time(0)
-        ))
-        return (id, try Data(contentsOf: manifest(of: id)))
-    }
-
     /// The clip had lost everything, and now its directory is gone as well. That proves nothing about other segments.
     func testAClipThatVanishesAfterItsManifestWasDamagedKeepsSegmentsBack() throws {
         let files = try writeSegments(1)
@@ -252,13 +240,5 @@ final class DamagedManifestTests: FootageTestCase {
         XCTAssertNil(footage.nextRetry)
         try footage.discardIncomplete(now: time(30))
         XCTAssertEqual(try contents(of: protected), [])
-    }
-
-    private func damageManifest(of id: String, _ content: String?) throws {
-        if let content {
-            try Data(content.utf8).write(to: manifest(of: id))
-        } else {
-            try FileManager.default.removeItem(at: manifest(of: id))
-        }
     }
 }

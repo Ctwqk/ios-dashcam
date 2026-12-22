@@ -24,6 +24,9 @@ class FootageTestCase: XCTestCase {
     let faults = Faults()
     var loop: URL { root.appendingPathComponent("segments") }
     var protected: URL { root.appendingPathComponent("protected") }
+    /// The list of deleted segments.
+    var list: URL { root.appendingPathComponent(SegmentTombstones.filename) }
+    var tombstones: SegmentTombstones { SegmentTombstones(loopDirectory: loop, fileSystem: makeFileSystem()) }
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("footage-\(UUID().uuidString)")
@@ -120,5 +123,46 @@ class FootageTestCase: XCTestCase {
 
     func contents(of directory: URL) throws -> [String] {
         try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+    }
+
+    // MARK: - Clips of an earlier session
+
+    /// A clip with both files, of which the second is on the list of deleted ones.
+    func makeClipOfAnEarlierVersion(_ files: [URL], isAwaited: Bool) throws -> String {
+        var footage = makeFootage()
+        let id = try XCTUnwrap(footage.protect(
+            [.file(files[0]), isAwaited ? .awaited(files[1]) : .file(files[1])], metadata: metadata(), location: nil, now: time(0)
+        ))
+        if isAwaited {
+            let directory = protected.appendingPathComponent(id)
+            try FileManager.default.moveItem(at: files[1], to: directory.appendingPathComponent(files[1].lastPathComponent))
+        }
+        try tombstones.add(names([files[1]]))
+        return id
+    }
+
+    /// A clip whose second segment could not be moved so far, or is not finished, and its manifest.
+    func makeClip(_ files: [URL], isAwaited: Bool) throws -> (id: String, manifest: Data) {
+        var footage = makeFootage()
+        faults.unmovable = Set(names([files[1]]))
+        defer { faults.unmovable = [] }
+        let id = try XCTUnwrap(footage.protect(
+            files.map { isAwaited && $0 == files[1] ? .awaited($0) : .file($0) },
+            metadata: metadata(), location: nil, now: time(0)
+        ))
+        return (id, try Data(contentsOf: manifest(of: id)))
+    }
+
+    func manifestEntry(_ key: String, of id: String) throws -> [String] {
+        let json = try JSONSerialization.jsonObject(with: Data(contentsOf: manifest(of: id))) as? [String: Any]
+        return try XCTUnwrap(json?[key] as? [String])
+    }
+
+    func damageManifest(of id: String, _ content: String?) throws {
+        if let content {
+            try Data(content.utf8).write(to: manifest(of: id))
+        } else {
+            try FileManager.default.removeItem(at: manifest(of: id))
+        }
     }
 }

@@ -237,6 +237,50 @@ final class UncertainFootageTests: XCTestCase {
         XCTAssertEqual(protection.status, FootageStatus())
     }
 
+    // MARK: - Manifests
+
+    /// Its manifest was damaged at launch, and is back while Photos is busy with what there was of the clip.
+    @MainActor
+    func testAClipKeepsWhatItsManifestNamesIfThatIsBackDuringASave() async throws {
+        for key in ["pending", "awaited"] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let files = [Segment(), Segment()].map { directories.segments.appendingPathComponent($0.filename) }
+            for file in files { try Data([1]).write(to: file) }
+            let metadata = ClipMetadata(trigger: .collision, startDate: Date(), segmentCount: 2, duration: 1)
+            let id = try XCTUnwrap(makeProtection(directories) { _ in }.protect(
+                [.file(files[0]), .awaited(files[1])], metadata: metadata, location: nil, isOpen: false
+            ))
+            let manifest = directories.protected.appendingPathComponent(id).appendingPathComponent("clip.json")
+            var json = try XCTUnwrap(
+                try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any]
+            )
+            for other in ["pending", "awaited"] { json[other] = other == key ? [files[1].lastPathComponent] : [] }
+            try Data("{".utf8).write(to: manifest)
+
+            let photos = SlowPhotos()
+            let protection = FileProtectionManager(
+                directory: directories.protected, exportDirectory: directories.exports, inspect: { _ in true },
+                saveToPhotos: { file, _, _ in await photos.save(file) }
+            )
+            protection.recoverSegments(from: directories.segments)
+            protection.saveIncomplete()
+            await waitUntil { photos.isBusy }
+            try JSONSerialization.data(withJSONObject: json).write(to: manifest)
+            photos.finish()
+            if key == "awaited" {
+                await waitUntil { protection.status == FootageStatus(incompleteClips: 1) }
+                XCTAssertEqual(photos.saved, [files[0].lastPathComponent])
+                XCTAssertEqual(try protectedClips(directories).map(\.id), [id])
+                XCTAssertEqual(try protectedNames(directories), [files[1].lastPathComponent])
+                protection.saveIncomplete()
+            }
+            await waitUntil { protection.status == FootageStatus() }
+            XCTAssertEqual(photos.saved, files.map(\.lastPathComponent))
+            XCTAssertEqual(videoFiles(in: directories.root), [])
+        }
+    }
+
     // MARK: - Order
 
     /// Two segments of an earlier version: either the clock was set back an hour between them, or the first writer was slow.
@@ -346,5 +390,23 @@ final class UncertainFootageTests: XCTestCase {
         let list = directories.root.appendingPathComponent("deleted-segments.json")
         guard FileManager.default.fileExists(atPath: list.path) else { return [] }
         return try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: list))
+    }
+}
+
+/// The first video is not saved before `finish()`.
+@MainActor
+private final class SlowPhotos {
+    private(set) var saved: [String] = []
+    private var first: CheckedContinuation<Void, Never>?
+    var isBusy: Bool { first != nil }
+
+    func save(_ file: URL) async {
+        if saved.isEmpty { await withCheckedContinuation { first = $0 } }
+        saved.append(file.lastPathComponent)
+    }
+
+    func finish() {
+        first?.resume()
+        first = nil
     }
 }

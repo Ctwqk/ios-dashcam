@@ -133,6 +133,15 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
         missingFiles.append(name)
     }
 
+    /// The user has deleted the segment, whether or not there still is a file. Without it, the clip is incomplete. Recovered
+    /// footage is not: it is only what was left.
+    mutating func delete(_ name: String) {
+        files.removeAll { $0.lastPathComponent == name }
+        guard trigger == .recovered else { return miss(name) }
+        missingFiles.removeAll { $0 == name }
+        forget(name)
+    }
+
     /// Nothing was recorded into the segment, so nothing is missing without it.
     mutating func forget(_ name: String) {
         confirm(name)
@@ -147,6 +156,7 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
         files.removeAll(where: saved.contains)
         let names = saved.map(\.lastPathComponent)
         awaitedFiles.removeAll(where: names.contains)
+        missingFiles.removeAll(where: names.contains)
         savedFiles += names.filter { !savedFiles.contains($0) }
         guard files.isEmpty, !isWaiting else { return }
         let settled = missingFiles.filter(accepted.contains)

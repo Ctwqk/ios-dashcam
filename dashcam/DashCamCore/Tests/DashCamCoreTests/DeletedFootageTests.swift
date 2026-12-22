@@ -3,8 +3,6 @@ import XCTest
 
 /// Footage the user has deleted, while its files, or the list of them, cannot be changed.
 final class DeletedFootageTests: FootageTestCase {
-    private var tombstones: SegmentTombstones { SegmentTombstones(loopDirectory: loop, fileSystem: makeFileSystem()) }
-
     /// Manifests may name a segment that was deleted: earlier versions let the next clip wait for it.
     func testADeletedSegmentNeverJoinsAClipThatAsksForIt() throws {
         for isDeletable in [true, false] {
@@ -333,24 +331,5 @@ final class DeletedFootageTests: FootageTestCase {
         XCTAssertEqual(footage.recoveredSegments, 1, "the other one keeps nobody waiting")
         XCTAssertFalse(try contents(of: protected).contains(id))
         XCTAssertEqual(try tombstones.names(), [])
-    }
-
-    /// A clip with both files, of which the second is on the list of deleted ones.
-    private func makeClipOfAnEarlierVersion(_ files: [URL], isAwaited: Bool) throws -> String {
-        var footage = makeFootage()
-        let id = try XCTUnwrap(footage.protect(
-            [.file(files[0]), isAwaited ? .awaited(files[1]) : .file(files[1])], metadata: metadata(), location: nil, now: time(0)
-        ))
-        if isAwaited {
-            let directory = protected.appendingPathComponent(id)
-            try FileManager.default.moveItem(at: files[1], to: directory.appendingPathComponent(files[1].lastPathComponent))
-        }
-        try tombstones.add(names([files[1]]))
-        return id
-    }
-
-    private func manifestEntry(_ key: String, of id: String) throws -> [String] {
-        let json = try JSONSerialization.jsonObject(with: Data(contentsOf: manifest(of: id))) as? [String: Any]
-        return try XCTUnwrap(json?[key] as? [String])
     }
 }

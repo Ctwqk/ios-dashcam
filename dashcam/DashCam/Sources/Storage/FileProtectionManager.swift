@@ -72,6 +72,8 @@ final class FileProtectionManager: ObservableObject {
     private let saveToPhotos: PhotoSaver
     private var footage: ProtectedFootage
     private var isExporting = false
+    /// Whether no clip is being saved, and none will be before something else happens. `exportPending` decides that at once.
+    var isIdle: Bool { !isExporting && footage.nextRetry == nil }
     private var retryGeneration = 0
 
     init(
