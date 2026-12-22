@@ -1,61 +1,5 @@
 import Foundation
 
-/// The file operations that can fail while footage is protected or deleted. Tests replace them.
-public struct ClipFileSystem: Sendable {
-    /// Everything in a directory except hidden files.
-    public var contents: @Sendable (URL) throws -> [URL]
-    public var isDirectory: @Sendable (URL) throws -> Bool
-    public var move: @Sendable (_ file: URL, _ destination: URL) throws -> Void
-    /// Replaces a file as a whole, or not at all.
-    public var write: @Sendable (_ data: Data, _ file: URL) throws -> Void
-    public var read: @Sendable (_ file: URL) throws -> Data
-    public var remove: @Sendable (_ file: URL) throws -> Void
-
-    public init(
-        contents: @escaping @Sendable (URL) throws -> [URL] = ClipFileSystem.live.contents,
-        isDirectory: @escaping @Sendable (URL) throws -> Bool = ClipFileSystem.live.isDirectory,
-        move: @escaping @Sendable (URL, URL) throws -> Void = ClipFileSystem.live.move,
-        write: @escaping @Sendable (Data, URL) throws -> Void = ClipFileSystem.live.write,
-        read: @escaping @Sendable (URL) throws -> Data = ClipFileSystem.live.read,
-        remove: @escaping @Sendable (URL) throws -> Void = ClipFileSystem.live.remove
-    ) {
-        self.contents = contents
-        self.isDirectory = isDirectory
-        self.move = move
-        self.write = write
-        self.read = read
-        self.remove = remove
-    }
-
-    public static let live = ClipFileSystem(
-        contents: {
-            try FileManager.default.contentsOfDirectory(
-                at: $0,
-                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-            )
-        },
-        isDirectory: {
-            guard let isDirectory = try $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory else {
-                throw CocoaError(.fileReadUnknown)
-            }
-            return isDirectory
-        },
-        move: { try FileManager.default.moveItem(at: $0, to: $1) },
-        write: { try $0.write(to: $1, options: .atomic) },
-        read: { try Data(contentsOf: $0) },
-        remove: { try FileManager.default.removeItem(at: $0) }
-    )
-
-    /// `nil` only if there certainly is no such file.
-    func readIfPresent(_ file: URL) throws -> Data? {
-        guard try contents(file.deletingLastPathComponent()).contains(where: {
-            $0.lastPathComponent == file.lastPathComponent
-        }) else { return nil }
-        return try read(file)
-    }
-}
-
 /// The on-disk home of protected footage: one directory per clip, holding its segment files and a small manifest.
 ///
 /// Protecting is a rename on the same volume, so it needs no space for the footage and takes effect at once. The manifest
@@ -64,7 +8,8 @@ public struct ClipFileSystem: Sendable {
 /// clip that lacks some of its segments cannot be taken for a whole one at the next launch.
 ///
 /// A clip whose manifest is lost is still found, but nobody can tell whether it is complete (`ProtectedClip.isSealed`). A
-/// damaged manifest is found even if no segment has been moved yet, because there must be some that belong to it.
+/// damaged manifest is found even if no segment has been moved yet, because there must be some that belong to it. So is a
+/// directory with neither manifest nor footage that cannot be removed: what was in it may have named others.
 ///
 /// Nothing in here deletes footage except `remove(_:from:)` (which `prepare()` finishes if need be), `discard(_:)` and
 /// `removeDeleted()`.
@@ -90,6 +35,9 @@ public struct ProtectedClipStore: Sendable {
         public var unrecorded: [String]
         /// Those not among `clips` because a usable manifest says that nothing is left to save.
         public var finished: [String] = []
+        /// Those not among `clips` because nothing is left of them but a directory that could not be removed. There is no
+        /// manifest that says what else belongs to them.
+        public var vacant: [ProtectedClip] = []
     }
 
     private struct Manifest: Codable {
@@ -200,12 +148,14 @@ public struct ProtectedClipStore: Sendable {
         for clipDirectory in directories.readable {
             do {
                 let record = try readManifest(in: clipDirectory)
-                guard let clip = try load(clipDirectory, record) else {
-                    if record.manifest != nil { listing.finished.append(clipDirectory.lastPathComponent) }
-                    continue
+                if let clip = try load(clipDirectory, record) {
+                    listing.clips.append(clip)
+                    if record.manifest == nil { listing.unrecorded.append(clip.id) }
+                } else if record.manifest != nil {
+                    listing.finished.append(clipDirectory.lastPathComponent)
+                } else {
+                    listing.vacant.append(vacantClip(clipDirectory))
                 }
-                listing.clips.append(clip)
-                if record.manifest == nil { listing.unrecorded.append(clip.id) }
             } catch {
                 listing.unreadable.append(clipDirectory.lastPathComponent)
             }
@@ -242,7 +192,10 @@ public struct ProtectedClipStore: Sendable {
             try fileManager.createDirectory(at: clip.directory, withIntermediateDirectories: true)
             try write(clip)
         } catch {
-            return ProtectResult(clip: refreshed(clip), unmoved: files, isRecorded: false)
+            clip = refreshed(clip)
+            // If there is nothing in it, nobody could tell later what it was for.
+            try? removeDirectory(clip.directory)
+            return ProtectResult(clip: clip, unmoved: files, isRecorded: false)
         }
 
         let recorded = clip
@@ -262,14 +215,16 @@ public struct ProtectedClipStore: Sendable {
     ///
     /// Throws unless there is a manifest that says what was saved, or the directory is certainly gone afterwards.
     /// With `isGuessed`, `clip` is only what was found without a manifest. If there may be a usable one by now, that stays,
-    /// too: it may be all that names some segments.
+    /// too: it may be all that names some segments. With `isTooEarly`, one may still come back, so only `files` are deleted, and
+    /// this throws unless the directory is gone.
     public func remove(
-        _ files: [URL], from clip: ProtectedClip, accepting accepted: [String] = [], isGuessed: Bool = false
+        _ files: [URL], from clip: ProtectedClip, accepting accepted: [String] = [], isGuessed: Bool = false,
+        isTooEarly: Bool = false
     ) throws {
         let isThere = Result { try exists(clip.directory) }
         if case .success(false) = isThere { return }
         let isReplaceable = Result {
-            guard isGuessed, try readManifest(in: clip.directory).manifest != nil else { return }
+            guard try isTooEarly || isGuessed && readManifest(in: clip.directory).manifest != nil else { return }
             throw CocoaError(.fileWriteFileExists)
         }
         var clip = clip
@@ -288,6 +243,10 @@ public struct ProtectedClipStore: Sendable {
         }
     }
 
+    /// Removes the directory of a clip of which nothing else is left. Throws unless it is certainly gone afterwards. What it
+    /// was for is not known, so no manifest is written in its place.
+    func removeVacant(_ clip: ProtectedClip) throws { try removeDirectory(clip.directory) }
+
     /// Deletes a clip with everything in it. Only for footage the user does not want.
     public func discard(_ clip: ProtectedClip) throws {
         guard fileManager.fileExists(atPath: clip.directory.path) else { return }
@@ -295,10 +254,10 @@ public struct ProtectedClipStore: Sendable {
     }
 
     /// Deletes what the user had deleted, but an earlier version moved into a clip all the same. The clip's manifest says
-    /// first that it is missing. What does not work now can be tried again.
-    func removeDeleted() {
+    /// first that it is missing. What does not work now can be tried again. The clips in `excluded` are left alone.
+    func removeDeleted(except excluded: Set<String> = []) {
         guard !deleted.isEmpty else { return }
-        for clipDirectory in (try? clipDirectories().readable) ?? [] {
+        for clipDirectory in (try? clipDirectories().readable) ?? [] where !excluded.contains(clipDirectory.lastPathComponent) {
             try? removeDeleted(from: clipDirectory)
         }
     }
@@ -311,12 +270,7 @@ public struct ProtectedClipStore: Sendable {
             guard directories.unreadable.isEmpty else { return deleted }
             return try directories.readable.reduce(into: Set<String>()) { names, clipDirectory in
                 names.formUnion(try fileSystem.contents(clipDirectory).map(\.lastPathComponent))
-                let record = try readManifest(in: clipDirectory)
-                if let manifest = record.manifest {
-                    names.formUnion(manifest.unsettled)
-                } else if try load(clipDirectory, record) != nil {
-                    names.formUnion(deleted)
-                }
+                names.formUnion(try readManifest(in: clipDirectory).manifest?.unsettled ?? deleted)
             }.intersection(deleted)
         } catch {
             return deleted
@@ -330,9 +284,7 @@ public struct ProtectedClipStore: Sendable {
             ordered: clip.hasKnownOrder, pending: clip.pendingFiles, awaited: clip.awaitedFiles, missing: clip.missingFiles,
             saved: clip.savedFiles, sealed: clip.isSealed, undeleted: clip.isUndeleted
         )
-        try fileSystem.write(
-            JSONEncoder().encode(manifest), clip.directory.appendingPathComponent(Self.manifestName)
-        )
+        try write(manifest, in: clip.directory)
     }
 
     // MARK: - Private
@@ -391,10 +343,18 @@ public struct ProtectedClipStore: Sendable {
         return !siblings.contains { $0.lastPathComponent == file.lastPathComponent }
     }
 
-    /// Leaves nothing behind of a clip without footage.
+    /// Leaves nothing behind of a clip without footage, or else a manifest that says so.
     private func dropped(_ clip: ProtectedClip) -> ProtectedClip {
-        try? removeManifestAndDirectory(clip.directory)
+        do { try removeManifestAndDirectory(clip.directory) } catch { try? write(clip) }
         return clip
+    }
+
+    private func vacantClip(_ clipDirectory: URL) -> ProtectedClip {
+        let name = clipDirectory.lastPathComponent
+        return ProtectedClip(
+            id: name, directory: clipDirectory, trigger: ClipMetadata.trigger(fromDirectoryName: name) ?? .recovered,
+            startDate: .distantPast, location: nil, files: [], isSealed: false
+        )
     }
 
     /// Throws if it cannot be read right now, or if nobody can tell whether there is one.
@@ -436,23 +396,36 @@ public struct ProtectedClipStore: Sendable {
         return clip.isWorthKeeping ? clip : nil
     }
 
-    /// Finishes `remove(_:from:)`, and removes the directory if there is nothing in it that `list()` would find.
+    /// Finishes `remove(_:from:)`, and removes the directory if there is nothing in it that `list()` would find. If that does
+    /// not work, a manifest stays, too: without it, nobody would know any more that nothing is missing.
     private func removeLeftovers(in clipDirectory: URL) throws {
         let record = try readManifest(in: clipDirectory)
         for name in record.manifest?.saved ?? [] {
             try removeIfPresent(clipDirectory.appendingPathComponent(name))
         }
         guard try load(clipDirectory, record) == nil, try holdsNoFootage(clipDirectory) else { return }
-        try? removeManifestAndDirectory(clipDirectory)
+        guard let manifest = record.manifest else { return try removeDirectory(clipDirectory) }
+        // There may be hidden files.
+        guard try fileManager.contentsOfDirectory(atPath: clipDirectory.path) == [Self.manifestName] else { return }
+        do { try removeManifestAndDirectory(clipDirectory) } catch { try write(manifest, in: clipDirectory) }
     }
 
     private func holdsNoFootage(_ clipDirectory: URL) throws -> Bool {
         try fileSystem.contents(clipDirectory).allSatisfy { $0.lastPathComponent == Self.manifestName }
     }
 
-    /// Never removes anything else: `rmdir` refuses a directory that is not empty after all. Throws unless both are gone.
+    private func write(_ manifest: Manifest, in clipDirectory: URL) throws {
+        try fileSystem.write(JSONEncoder().encode(manifest), clipDirectory.appendingPathComponent(Self.manifestName))
+    }
+
+    /// Never removes anything else. Throws unless both are gone.
     private func removeManifestAndDirectory(_ clipDirectory: URL) throws {
         try removeIfPresent(clipDirectory.appendingPathComponent(Self.manifestName))
+        try removeDirectory(clipDirectory)
+    }
+
+    /// `rmdir` refuses a directory that is not empty after all. Throws unless it is certainly gone.
+    private func removeDirectory(_ clipDirectory: URL) throws {
         guard rmdir(clipDirectory.path) != 0, errno != ENOENT else { return }
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }

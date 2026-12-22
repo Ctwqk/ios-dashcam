@@ -340,10 +340,7 @@ extension DamagedManifestTests {
                 XCTAssertEqual(footage.nextRetry, time(30))
                 for now in [0.0, 29, 30] { try assertNothingIsLetGo(&footage, files[2], deleted: [files[1]], now: now) }
                 XCTAssertEqual(footage.nextRetry, time(90), "the delay grows")
-                // Without a manifest, nothing would tell the next launch of a clip.
-                if way != .relaunched || isManifestStuck {
-                    try check(way, &footage, clipOnDisk, files[2], deleted: [files[1]])
-                }
+                try check(way, &footage, clipOnDisk, files[2], deleted: [files[1]])
                 try cleanUp()
             }
         }
@@ -411,41 +408,5 @@ extension DamagedManifestTests {
             try assertNothingIsLetGo(&footage, file, deleted: deleted, now: 300)
         }
         try cleanUp()
-    }
-
-    /// For the next round.
-    private func cleanUp() throws {
-        (faults.isDiskFull, faults.undeletable) = (false, [])
-        for name in try contents(of: root) { try FileManager.default.removeItem(at: root.appendingPathComponent(name)) }
-        try FileManager.default.createDirectory(at: loop, withIntermediateDirectories: true)
-    }
-
-    private func assertNothingIsLetGo(
-        _ footage: inout ProtectedFootage, _ file: URL, deleted: [URL], now: TimeInterval = 0, line: UInt = #line
-    ) throws {
-        XCTAssertNil(footage.next(now: time(now)), line: line)
-        XCTAssertEqual(footage.recoveredSegments, 0, line: line)
-        try footage.discardRecovered(now: time(now))
-        XCTAssertEqual(try contents(of: loop), names([file]), "it may belong to the clip", line: line)
-        XCTAssertEqual(try tombstones.names(), Set(names(deleted)), "the manifest may name them", line: line)
-    }
-
-    private func approvedClip(in footage: inout ProtectedFootage) throws -> ProtectedClip {
-        try footage.recoverSegments(from: loop, now: time(0))
-        footage.approveIncomplete()
-        return try XCTUnwrap(footage.next(now: time(0)))
-    }
-
-    private func makeClip(
-        _ files: [URL], unmoved: [URL], damage: String?, deleted: [URL]
-    ) throws -> (id: String, manifest: Data) {
-        faults.unmovable = Set(names(unmoved))
-        defer { faults.unmovable = [] }
-        var footage = makeFootage()
-        let id = try XCTUnwrap(protect(files, in: &footage))
-        let manifest = try Data(contentsOf: manifest(of: id))
-        try damageManifest(of: id, damage)
-        try tombstones.add(names(deleted))
-        return (id, manifest)
     }
 }

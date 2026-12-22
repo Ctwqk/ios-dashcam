@@ -164,7 +164,7 @@ final class DashcamViewModel: ObservableObject {
                 // Otherwise all there was went into the collision's clip, and its status is showing.
                 self.showStatus(NSLocalizedString("status.noSegments", comment: ""))
             }
-            self.fileProtection.retryExports()
+            self.fileProtection.retryExports(isRequested: false)
         }
     }
 
@@ -176,9 +176,9 @@ final class DashcamViewModel: ObservableObject {
         }
     }
 
-    /// Tries again to save clips that are not in Photos yet.
-    func retryExports() {
-        fileProtection.retryExports()
+    /// Tries again to save clips that are not in Photos yet: the user has asked for it, or is back in the app.
+    func retryExports(isRequested: Bool = true) {
+        fileProtection.retryExports(isRequested: isRequested)
     }
 
     func discardFailedFootage() {

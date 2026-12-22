@@ -157,7 +157,8 @@ public struct ProtectedFootage: Sendable {
         checkDeleted(now: now)
         // The user may have decided about what there is of it, but there may be more.
         takeOverManifests(now: now)
-        if needsResolving, accessRetry.isDue(at: now) { resolve(now: now) }
+        let isAccessDue = needsResolving && accessRetry.isDue(at: now)
+        if isAccessDue || nextCleanup.map({ $0 <= now }) == true { resolve(now: now, isRetry: isAccessDue) }
         // Putting a clip in order may tell whose the other segments are not.
         defer { recoverLeftovers(now: now) }
         var tried: Set<String> = []
@@ -173,12 +174,13 @@ public struct ProtectedFootage: Sendable {
     /// When `next(now:)` is worth asking again.
     public var nextRetry: Date? {
         let resolving = isResolvable ? .distantPast : needsResolving ? accessRetry.date ?? .distantPast : nil
-        return [queue.nextRetry, resolving].compactMap { $0 }.min()
+        return [queue.nextRetry, resolving, nextCleanup].compactMap { $0 }.min()
     }
 
-    /// Makes everything that failed due right away.
-    public mutating func retryNow(now: Date) {
-        resolve(now: now)
+    /// Makes everything that failed due right away. Only if the user has asked for it (`isRequested`), that includes saved clips
+    /// that could not be cleared away: otherwise their manifests may need the time to come back.
+    public mutating func retryNow(now: Date, isRequested: Bool = true) {
+        resolve(now: now, isRequested: isRequested)
         queue.retryNow()
     }
 
@@ -220,11 +222,13 @@ public struct ProtectedFootage: Sendable {
         } else if rest.files.isEmpty {
             queue.succeeded(clip.id)
         }
-        let removal = Result { try store.remove(files, from: current, accepting: clip.missingFiles, isGuessed: isGuessed) }
-        entries[clip.id]?.settle(removal)
+        // If deleting what was saved before has failed, its manifest may only be out of reach for a while.
+        let isTooEarly = isGuessed && entries[clip.id]?.isWaiting(at: now) == true
+        let removal = Result {
+            try store.remove(files, from: current, accepting: clip.missingFiles, isGuessed: isGuessed, isTooEarly: isTooEarly)
+        }
+        entries[clip.id]?.settle(removal, backoff, now: now)
         reload()
-        // Not at once: its manifest may only be out of reach for a moment.
-        if entries[clip.id]?.isUnfinished == true, accessRetry.isDue(at: now) { accessRetry.failed(backoff, now: now) }
         recoverLeftovers(now: now)
         try removal.get()
     }
@@ -287,10 +291,13 @@ public struct ProtectedFootage: Sendable {
 
     /// Whether there may be more to find out about an earlier session.
     private var needsResolving: Bool {
-        isInaccessible || hasUnfinished || (leftoverDirectory != nil && entries.values.contains(where: \.isUnresolved))
+        isInaccessible || (leftoverDirectory != nil && entries.values.contains(where: \.isUnresolved))
     }
 
-    private var hasUnfinished: Bool { entries.values.contains(where: \.isUnfinished) }
+    /// When the first of the saved clips that could not be cleared away is due again.
+    private var nextCleanup: Date? {
+        entries.values.filter(\.isUnfinished).map { $0.retryAfter ?? .distantPast }.min()
+    }
 
     /// Whether there is a clip that can be put in order right now, whatever else cannot be read.
     private var isResolvable: Bool {
@@ -314,35 +321,27 @@ public struct ProtectedFootage: Sendable {
         if isDeletedUnreadable || store.deleted != known { resolve(now: now, isRetry: false) }
     }
 
-    /// Finds out whose the segments of an earlier session are, as far as the clips can be read.
-    private mutating func resolve(now: Date, isRetry: Bool = true) {
+    /// Finds out whose the segments of an earlier session are, as far as the clips can be read. A clip that could not be cleared
+    /// away is left alone until it is due, whatever the reason for this is, unless the user has asked for it.
+    private mutating func resolve(now: Date, isRetry: Bool = true, isRequested: Bool = false) {
+        let waiting = isRequested ? [] : Set(entries.filter { $0.value.isWaiting(at: now) }.keys)
         _ = try? store.adoptLooseFiles()
         let isListRead = leftoverDirectory.map { (try? readDeleted(for: $0)) != nil } ?? false
-        store.removeDeleted()
-        for id in entries.keys { entries[id]?.finish(in: store) }
+        store.removeDeleted(except: waiting)
+        for id in entries.keys where !waiting.contains(id) { entries[id]?.finish(in: store, backoff, now: now) }
         leftovers.removeAll { store.deleted.contains($0.lastPathComponent) }
         reload()
         if let directory = leftoverDirectory, isListRead {
             // One by one, because archiving reads the clips again: one that could not be read before may turn up only then.
             // As long as it cannot be read, it stays unresolved.
             while let id = entries.filter({ $0.value.isUnresolved && isReadable($0.key) }).keys.min(),
-                  let clip = entries[id]?.clip {
-                entries[id]?.isUnresolved = false
-                // Nobody is writing an awaited one any more. What there is of it is moved, but that does not complete it.
-                let here = Set(clip.files.map(\.lastPathComponent))
-                let elsewhere = clip.expectedFiles.filter {
-                    clip.pendingFiles.contains($0) || clip.awaitedFiles.contains($0) && !here.contains($0)
-                }
+                  let elsewhere = entries[id]?.resolve(in: directory, deleted: store.deleted) {
                 guard !elsewhere.isEmpty else { continue }
-                // What the user has deleted is never moved. The clip lacks it, as if the file were gone already.
-                for name in elsewhere where store.deleted.contains(name) { entries[id]?.clip.delete(name) }
-                entries[id]?.backlog = elsewhere.filter { !store.deleted.contains($0) }
-                    .map(directory.appendingPathComponent)
                 leftovers.removeAll { elsewhere.contains($0.lastPathComponent) }
                 archive(id, now: now)
             }
         }
-        if !isInaccessible, !hasUnfinished {
+        if !isInaccessible {
             accessRetry = AccessRetry()
         } else if isRetry || accessRetry.date == nil {
             accessRetry.failed(backoff, now: now)
@@ -473,11 +472,12 @@ public struct ProtectedFootage: Sendable {
                 entries[id]?.update(found: found[id], isManifestLost: listing.unrecorded.contains(id))
                 // What was saved, or what the user said, was only about what there was without the manifest.
                 if let known, entries[id]?.hasMore(than: known, except: store.deleted) == true { queue.reopen(id) }
-                if found[id] == nil, entries[id]?.isOver(isRecorded: listing.finished.contains(id)) == true { entries[id] = nil }
+                if found[id] == nil, entries[id]?.isOver(in: listing) == true { entries[id] = nil }
             }
             for clip in listing.clips where entries[clip.id] == nil {
                 entries[clip.id] = Entry(found: clip, isManifestLost: listing.unrecorded.contains(clip.id))
             }
+            for clip in listing.vacant where entries[clip.id] == nil { entries[clip.id] = Entry(vacant: clip) }
         } else {
             isStoreUnreadable = true
         }

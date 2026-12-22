@@ -46,7 +46,7 @@ struct DashcamView: View {
         .onChange(of: scenePhase) { _, newPhase in
             guard newPhase == .active else { return }
             viewModel.refreshCameraAvailability()
-            viewModel.retryExports()
+            viewModel.retryExports(isRequested: false)
         }
         .alert(NSLocalizedString("alert.stopRecording", comment: ""), isPresented: $viewModel.showSaveDialog) {
             Button(NSLocalizedString("alert.saveToPhotos", comment: ""), role: nil) {

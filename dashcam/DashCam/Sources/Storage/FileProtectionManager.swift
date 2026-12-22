@@ -68,6 +68,7 @@ final class FileProtectionManager: ObservableObject {
 
     private let fileManager = FileManager.default
     private let exportDirectory: URL
+    private let now: () -> Date
     private let inspect: Inspector
     private let saveToPhotos: PhotoSaver
     private var footage: ProtectedFootage
@@ -81,10 +82,12 @@ final class FileProtectionManager: ObservableObject {
         exportDirectory: URL = FileManager.default.temporaryDirectory.appendingPathComponent("dashcam-export"),
         backoff: RetryBackoff = RetryBackoff(base: 30, cap: 1800),
         fileSystem: ClipFileSystem = .live,
+        now: @escaping () -> Date = { Date() },
         inspect: @escaping Inspector = FileProtectionManager.isPlayable,
         saveToPhotos: @escaping PhotoSaver = FileProtectionManager.saveFileToPhotos
     ) {
         self.exportDirectory = exportDirectory
+        self.now = now
         self.inspect = inspect
         self.saveToPhotos = saveToPhotos
         self.footage = ProtectedFootage(
@@ -103,7 +106,7 @@ final class FileProtectionManager: ObservableObject {
     /// Takes over the segments an earlier session left in the loop's directory. Call before recording starts.
     func recoverSegments(from directory: URL) {
         do {
-            let count = try footage.recoverSegments(from: directory, now: Date())
+            let count = try footage.recoverSegments(from: directory, now: now())
             if count > 0 { Log.storage.notice("recovered \(count) segment(s) from an earlier session") }
         } catch {
             Log.storage.error("could not look for footage of an earlier session: \(error.localizedDescription)")
@@ -115,7 +118,7 @@ final class FileProtectionManager: ObservableObject {
     /// Files that cannot be moved to protected storage now are tried again before it is saved.
     func protect(_ parts: [ClipPart], metadata: ClipMetadata, location: CLLocation?, isOpen: Bool) -> String? {
         let id = footage.protect(
-            parts, metadata: metadata, location: location.map(ClipLocation.init), isOpen: isOpen, now: Date()
+            parts, metadata: metadata, location: location.map(ClipLocation.init), isOpen: isOpen, now: now()
         )
         if let id { logProblems(of: id) }
         publish()
@@ -125,7 +128,7 @@ final class FileProtectionManager: ObservableObject {
     /// Adds segments to a clip, or tells what became of those it is waiting for, also after `release`.
     /// Returns `false` if there is no such clip any more.
     func add(_ parts: [ClipPart], to id: String) -> Bool {
-        let exists = footage.add(parts, to: id, now: Date())
+        let exists = footage.add(parts, to: id, now: now())
         logProblems(of: id)
         publish()
         return exists
@@ -133,7 +136,7 @@ final class FileProtectionManager: ObservableObject {
 
     /// Lets a clip be saved: no more footage is being added to it, except what it is waiting for.
     func release(_ id: String) {
-        footage.release(id, now: Date())
+        footage.release(id, now: now())
         logProblems(of: id)
         publish()
     }
@@ -156,7 +159,7 @@ final class FileProtectionManager: ObservableObject {
     /// Saves everything that is due. Does nothing if a save is running; it goes on with the rest by itself.
     func exportPending() {
         guard !isExporting else { return }
-        guard let clip = footage.next(now: Date()) else {
+        guard let clip = footage.next(now: now()) else {
             publish()
             scheduleRetry()
             return
@@ -169,9 +172,10 @@ final class FileProtectionManager: ObservableObject {
         }
     }
 
-    /// Tries failed clips again without waiting for their delay.
-    func retryExports() {
-        footage.retryNow(now: Date())
+    /// Tries failed clips again without waiting for their delay. Saved ones that could not be deleted wait all the same, unless
+    /// the user has asked for this.
+    func retryExports(isRequested: Bool = true) {
+        footage.retryNow(now: now(), isRequested: isRequested)
         exportPending()
     }
 
@@ -198,23 +202,23 @@ final class FileProtectionManager: ObservableObject {
     // MARK: - Discard (only on the user's request)
 
     func discardRecovered() {
-        discard { try $0.discardRecovered(now: Date()) }
+        discard { try $0.discardRecovered(now: now()) }
     }
 
     func discardIncomplete() {
-        discard { try $0.discardIncomplete(now: Date()) }
+        discard { try $0.discardIncomplete(now: now()) }
     }
 
     func discardUndeleted() {
-        discard { try $0.discardUndeleted(now: Date()) }
+        discard { try $0.discardUndeleted(now: now()) }
     }
 
     func discardFailed() {
-        discard { try $0.discardFailed(now: Date()) }
+        discard { try $0.discardFailed(now: now()) }
     }
 
     func discardUnreadable() {
-        discard { try $0.discardUnreadable(now: Date()) }
+        discard { try $0.discardUnreadable(now: now()) }
     }
 
     // MARK: - Private: Export
@@ -225,14 +229,14 @@ final class FileProtectionManager: ObservableObject {
             let isDamaged = attempt.error == nil && attempt.unreadableCount > 0
             do {
                 try footage.saved(
-                    attempt.savedFiles, of: clip, unreadable: isDamaged ? SaveError.unreadable.message : nil, now: Date()
+                    attempt.savedFiles, of: clip, unreadable: isDamaged ? SaveError.unreadable.message : nil, now: now()
                 )
             } catch {
                 Log.storage.error("could not delete a saved clip: \(error.localizedDescription)")
             }
         }
         if let error = attempt.error {
-            footage.failed(clip, error.failure, message: error.message, now: Date())
+            footage.failed(clip, error.failure, message: error.message, now: now())
         } else {
             savedCount += 1
         }
@@ -249,7 +253,7 @@ final class FileProtectionManager: ObservableObject {
         retryGeneration += 1
         guard let date = footage.nextRetry else { return }
         let generation = retryGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, date.timeIntervalSinceNow)) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, date.timeIntervalSince(now()))) { [weak self] in
             guard let self, self.retryGeneration == generation else { return }
             self.exportPending()
         }
@@ -315,13 +319,6 @@ final class FileProtectionManager: ObservableObject {
             return try await asset.load(.duration).seconds > 0
         } catch let error where isDamage(error) {
             return false
-        }
-    }
-
-    static func isDamage(_ error: Error) -> Bool {
-        switch (error as? AVError)?.code {
-        case .fileFormatNotRecognized, .fileFailedToParse, .invalidSourceMedia, .decodeFailed: return true
-        default: return false
         }
     }
 
@@ -461,6 +458,15 @@ final class FileProtectionManager: ObservableObject {
         } catch {
             Log.storage.error("Photos rejected the clip: \(error.localizedDescription)")
             throw SaveError.photosSaveFailed
+        }
+    }
+}
+
+extension FileProtectionManager {
+    static func isDamage(_ error: Error) -> Bool {
+        switch (error as? AVError)?.code {
+        case .fileFormatNotRecognized, .fileFailedToParse, .invalidSourceMedia, .decodeFailed: return true
+        default: return false
         }
     }
 }

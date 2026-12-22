@@ -134,7 +134,10 @@ missing. If a clip has no usable manifest, the whole list stays, because that ma
 includes a clip without one of which nothing is left but a deleted segment whose file cannot be deleted. It also includes
 a clip of which something was just saved, but whose manifest could not be written, for example on a full disk: the segments
 in the loop's directory stay where they are, too, until there is a manifest again, or the clip's directory is gone. That it
-cannot be looked at, or cleared, proves nothing. Both are tried again with a growing delay.
+cannot be looked at, or cleared, proves nothing. Both are tried again with a growing delay. Each clip has its own: nothing
+that happens to another one, or to the list, makes it due sooner, only *Retry* does, because its manifest may just be out of
+reach for a while. If that is back, it is used at once. After a relaunch, an empty directory that cannot be removed still
+counts as such a clip. You can delete it, too.
 
 **Nothing of an earlier session is saved before it is in order.** That takes the list of deleted segments and the clip's
 directory: deleted segments are removed from the clip, and it gets those its manifest names. While the list cannot be read,

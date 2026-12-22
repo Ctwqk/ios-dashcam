@@ -49,8 +49,13 @@ extension ProtectedFootage {
         /// Whether what there was of the clip is saved since its manifest was lost, and that is on disk: there is a manifest
         /// again, or the clip's directory is gone.
         var isSettled = false
-        /// Whether something of the clip was saved, but that is not on disk yet. It is tried again.
+        /// Whether something of the clip was saved, but that is not on disk yet, or its directory is all that is left of it. It
+        /// is tried again to put that right.
         var isUnfinished = false
+        /// When that is tried again without the user asking for it. Each clip has its own delay, whatever happens to others: its
+        /// manifest may only be out of reach for a while, and must not be replaced by a guess before that.
+        private(set) var cleanup = AccessRetry()
+        var retryAfter: Date? { cleanup.date }
         /// Whether the manifest knows if the user has tried to delete the clip.
         var isNoted = true
         /// The names of those of its files that turned out not to be playable.
@@ -74,9 +79,12 @@ extension ProtectedFootage {
         }
 
         /// Whether there is nothing left to do for the clip, if it has no footage on disk any more. Without a manifest that says
-        /// so (`isRecorded`), segments elsewhere may still turn out to be its, until its directory is gone as well.
-        func isOver(isRecorded: Bool) -> Bool {
-            !isOpen && !clip.isWorthKeeping && (isRecorded || !isOwnerUnknown || !isUnfinished)
+        /// so, segments elsewhere may still turn out to be its, until its directory is gone as well. Even if they cannot, the
+        /// next launch could not tell what an empty directory was for.
+        func isOver(in listing: ProtectedClipStore.Listing) -> Bool {
+            guard !isOpen, !clip.isWorthKeeping else { return false }
+            if !isUnfinished || listing.finished.contains(clip.id) { return true }
+            return !isOwnerUnknown && !listing.vacant.contains { $0.id == clip.id }
         }
 
         /// Whether a part of it is saved, and its manifest is back since it was `known`, and names segments nobody knew of
@@ -86,17 +94,30 @@ extension ProtectedFootage {
         }
 
         /// `removal` is what became of deleting the saved files from the store. If that failed, there may be no usable
-        /// manifest yet, so segments elsewhere may still be the clip's.
-        mutating func settle(_ removal: Result<Void, Error>) {
-            if case .success = removal { isSettled = true } else { isSettled = false }
-            isUnfinished = !isSettled
+        /// manifest yet, so segments elsewhere may still be the clip's. Trying before `retryAfter` does not postpone that.
+        mutating func settle(_ removal: Result<Void, Error>, _ backoff: RetryBackoff, now: Date) {
+            if case .success = removal { return settle(true) }
+            (isSettled, isUnfinished) = (false, true)
+            if cleanup.isDue(at: now) { cleanup.failed(backoff, now: now) }
         }
 
+        private mutating func settle(_ isSettled: Bool) {
+            (self.isSettled, isUnfinished, cleanup) = (isSettled, false, AccessRetry())
+        }
+
+        /// Whether it has to be left as it is for now, unless the user asks for another attempt.
+        func isWaiting(at now: Date) -> Bool { isUnfinished && !cleanup.isDue(at: now) }
+
+        /// Whether nothing at all is known of the clip.
+        private var isVacant: Bool { isUnfinished && clip.expectedFiles.isEmpty }
+
         /// Tries again to get on disk what was saved, unless its manifest is back by now.
-        mutating func finish(in store: ProtectedClipStore) {
+        mutating func finish(in store: ProtectedClipStore, _ backoff: RetryBackoff, now: Date) {
             guard isUnfinished else { return }
             let saved = clip.savedFiles.map { clip.directory.appendingPathComponent($0) }
-            settle(Result { try store.remove(saved, from: clip, isGuessed: isGuessed) })
+            settle(Result {
+                if isVacant { try store.removeVacant(clip) } else { try store.remove(saved, from: clip, isGuessed: isGuessed) }
+            }, backoff, now: now)
         }
 
         mutating func add(_ parts: [ClipPart]) {
@@ -125,6 +146,21 @@ extension ProtectedFootage {
             }
         }
 
+        /// Puts what is still in the loop's `directory` on the backlog. Returns the names of all that is not here.
+        mutating func resolve(in directory: URL, deleted: Set<String>) -> [String] {
+            isUnresolved = false
+            // Nobody is writing an awaited one any more. What there is of it is moved, but that does not complete it.
+            let here = Set(clip.files.map(\.lastPathComponent))
+            let elsewhere = clip.expectedFiles.filter {
+                clip.pendingFiles.contains($0) || clip.awaitedFiles.contains($0) && !here.contains($0)
+            }
+            guard !elsewhere.isEmpty else { return [] }
+            // What the user has deleted is never moved. The clip lacks it, as if the file were gone already.
+            for name in elsewhere where deleted.contains(name) { clip.delete(name) }
+            backlog = elsewhere.filter { !deleted.contains($0) }.map(directory.appendingPathComponent)
+            return elsewhere
+        }
+
         /// Forgets what was read before the list of deleted segments, but not what the user has said.
         mutating func replace(with found: ProtectedClip, isManifestLost: Bool) {
             let isUndeleted = clip.isUndeleted || found.isUndeleted
@@ -133,19 +169,21 @@ extension ProtectedFootage {
             isOutdated = false
             isGuessed = isManifestLost
             self.isManifestLost = isManifestLost
-            if !isManifestLost { isUnfinished = false }
+            if !isManifestLost { settle(isSettled) }
         }
 
         /// `found` is the clip as it is on disk, or `nil` if there is no footage in its directory.
         mutating func update(found: ProtectedClip?, isManifestLost: Bool) {
             if isGuessed, !isManifestLost, let found { return complete(from: found) }
+            // There is something of it after all, so the user can decide about that.
+            if isVacant, found != nil { settle(false) }
             clip.update(found: found?.files ?? [])
             // Without it, the next launch could not tell whether the clip is complete.
             if isManifestLost, clip.isSealed || isOpen { isRecorded = false }
             // Only a manifest that makes sense again proves that this is over.
             guard found != nil else { return }
             self.isManifestLost = isManifestLost
-            if !isManifestLost { (isSettled, isUnfinished) = (false, false) }
+            if !isManifestLost { settle(false) }
         }
 
         /// Its manifest is back, and may name segments elsewhere, or deleted ones. Nothing there is nobody's, and the clip is
@@ -156,7 +194,7 @@ extension ProtectedFootage {
             isUnresolved = true
             isGuessed = false
             isManifestLost = false
-            (isSettled, isUnfinished) = (false, false)
+            settle(false)
         }
     }
 }
@@ -167,5 +205,11 @@ extension ProtectedFootage.Entry {
         self.init(
             clip: clip, isFromEarlierSession: true, isUnresolved: true, isGuessed: isManifestLost, isManifestLost: isManifestLost
         )
+    }
+
+    /// One of which only the directory is left. Its manifest may still come back.
+    init(vacant clip: ProtectedClip) {
+        self.init(found: clip, isManifestLost: true)
+        isUnfinished = true
     }
 }

@@ -1,0 +1,57 @@
+import Foundation
+
+/// The file operations that can fail while footage is protected or deleted. Tests replace them.
+public struct ClipFileSystem: Sendable {
+    /// Everything in a directory except hidden files.
+    public var contents: @Sendable (URL) throws -> [URL]
+    public var isDirectory: @Sendable (URL) throws -> Bool
+    public var move: @Sendable (_ file: URL, _ destination: URL) throws -> Void
+    /// Replaces a file as a whole, or not at all.
+    public var write: @Sendable (_ data: Data, _ file: URL) throws -> Void
+    public var read: @Sendable (_ file: URL) throws -> Data
+    public var remove: @Sendable (_ file: URL) throws -> Void
+
+    public init(
+        contents: @escaping @Sendable (URL) throws -> [URL] = ClipFileSystem.live.contents,
+        isDirectory: @escaping @Sendable (URL) throws -> Bool = ClipFileSystem.live.isDirectory,
+        move: @escaping @Sendable (URL, URL) throws -> Void = ClipFileSystem.live.move,
+        write: @escaping @Sendable (Data, URL) throws -> Void = ClipFileSystem.live.write,
+        read: @escaping @Sendable (URL) throws -> Data = ClipFileSystem.live.read,
+        remove: @escaping @Sendable (URL) throws -> Void = ClipFileSystem.live.remove
+    ) {
+        self.contents = contents
+        self.isDirectory = isDirectory
+        self.move = move
+        self.write = write
+        self.read = read
+        self.remove = remove
+    }
+
+    public static let live = ClipFileSystem(
+        contents: {
+            try FileManager.default.contentsOfDirectory(
+                at: $0,
+                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            )
+        },
+        isDirectory: {
+            guard let isDirectory = try $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            return isDirectory
+        },
+        move: { try FileManager.default.moveItem(at: $0, to: $1) },
+        write: { try $0.write(to: $1, options: .atomic) },
+        read: { try Data(contentsOf: $0) },
+        remove: { try FileManager.default.removeItem(at: $0) }
+    )
+
+    /// `nil` only if there certainly is no such file.
+    func readIfPresent(_ file: URL) throws -> Data? {
+        guard try contents(file.deletingLastPathComponent()).contains(where: {
+            $0.lastPathComponent == file.lastPathComponent
+        }) else { return nil }
+        return try read(file)
+    }
+}
