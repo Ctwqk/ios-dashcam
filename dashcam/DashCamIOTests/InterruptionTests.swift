@@ -213,3 +213,228 @@ final class InterruptionTests: XCTestCase {
         }
     }
 }
+
+// MARK: - Interrupted cleanup
+
+/// What is left of a clip can be neither cleared away nor looked at for a while. The files here are not real videos.
+final class InterruptedCleanupTests: XCTestCase {
+    private final class Disk: @unchecked Sendable {
+        let start = Date(timeIntervalSince1970: 1_773_930_235)
+        /// What time it is, in seconds after `start`.
+        var time: TimeInterval = 0
+        /// How long it takes to list the protected directory the next time.
+        var delay: TimeInterval = 0
+        var isFull = false
+        var isManifestUnreadable = false
+        var undeletable: Set<String> = []
+        /// Called when a manifest is to be written.
+        var onWrite: () throws -> Void = {}
+    }
+
+    @MainActor
+    private func launch(
+        _ directories: FootageDirectories, _ disk: Disk, isRecovering: Bool = true,
+        save: @escaping (String) throws -> Void = { _ in }
+    ) -> FileProtectionManager {
+        let protected = directories.protected.lastPathComponent
+        let protection = FileProtectionManager(
+            directory: directories.protected, exportDirectory: directories.exports,
+            fileSystem: ClipFileSystem(
+                contents: { url in
+                    if url.lastPathComponent == protected { (disk.time, disk.delay) = (disk.time + disk.delay, 0) }
+                    return try ClipFileSystem.live.contents(url)
+                },
+                write: { data, file in
+                    try disk.onWrite()
+                    if disk.isFull { throw CocoaError(.fileWriteOutOfSpace) }
+                    try ClipFileSystem.live.write(data, file)
+                },
+                read: { file in
+                    if disk.isManifestUnreadable { throw CocoaError(.fileReadNoPermission) }
+                    return try ClipFileSystem.live.read(file)
+                },
+                remove: { file in
+                    if disk.undeletable.contains(file.lastPathComponent) { throw CocoaError(.fileWriteNoPermission) }
+                    try ClipFileSystem.live.remove(file)
+                }
+            ),
+            now: { disk.start + disk.time }, inspect: { _ in true },
+            saveToPhotos: { file, _, _ in try save(file.lastPathComponent) }
+        )
+        if isRecovering { protection.recoverSegments(from: directories.segments) }
+        return protection
+    }
+
+    /// Without the permission to change it, nothing in the protected directory can be removed or moved.
+    private func setProtected(_ isLocked: Bool, _ directories: FootageDirectories) throws {
+        try FileManager.default.setAttributes(
+            [.posixPermissions: isLocked ? 0o555 : 0o755], ofItemAtPath: directories.protected.path
+        )
+    }
+
+    @MainActor
+    private func assertIsRecovered(
+        _ protection: FileProtectionManager, _ names: [String], _ directories: FootageDirectories, line: UInt = #line
+    ) throws {
+        XCTAssertEqual(protection.status, FootageStatus(recoveredSegments: names.count), line: line)
+        XCTAssertTrue(protection.isIdle, line: line)
+        XCTAssertEqual(try protectedNames(directories), names, line: line)
+        XCTAssertEqual(videoFiles(in: directories.segments), [], line: line)
+    }
+
+    /// The only segment of a clip was empty. When the clip is closed, its manifest cannot be read, and the disk is full.
+    @MainActor
+    func testTheManifestOfAnEmptyClipSurvivesWhileItCannotBeRead() async throws {
+        for isHidden in [true, false] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let disk = Disk()
+            let protection = launch(directories, disk, isRecovering: false)
+            let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments)
+            let segment = Segment()
+            loop.handle(.started(segment))
+            loop.beginClip(.manual, location: nil, in: protection)
+            let clip = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: directories.protected.path).first)
+            let directory = directories.protected.appendingPathComponent(clip)
+            if isHidden { try Data().write(to: directory.appendingPathComponent(".hidden")) }
+            if !isHidden { try setProtected(true, directories) }
+            loop.handle(.empty(segment))
+            let manifest = directory.appendingPathComponent("clip.json")
+            let recorded = try Data(contentsOf: manifest)
+
+            (disk.isManifestUnreadable, disk.isFull) = (true, true)
+            loop.endClip(.manual)
+            XCTAssertEqual(try? Data(contentsOf: manifest), recorded)
+
+            (disk.isManifestUnreadable, disk.isFull) = (false, false)
+            try setProtected(false, directories)
+            try Data([1]).write(to: directories.segments.appendingPathComponent("other.mov"))
+            try assertIsRecovered(launch(directories, disk), ["other.mov"], directories)
+        }
+    }
+
+    /// The app was killed while the manifest of a saved clip was next to its directory. It cannot be moved back at launch.
+    @MainActor
+    func testAManifestNextToItsDirectoryIsPutBackWithoutARelaunch() async throws {
+        for (isHidden, isRequested) in [(true, true), (true, false), (false, true), (false, false)] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let disk = Disk()
+            let files = ["a.mov", "b.mov"].map(directories.segments.appendingPathComponent)
+            for file in files { try Data([1]).write(to: file) }
+            let metadata = ClipMetadata(trigger: .collision, startDate: disk.start, segmentCount: 1, duration: 1)
+            var id = ""
+            var protection = launch(directories, disk, isRecovering: false) { _ in
+                try Data().write(to: directories.protected.appendingPathComponent(id).appendingPathComponent(".hidden"))
+            }
+            id = try XCTUnwrap(protection.protect([.file(files[0])], metadata: metadata, location: nil, isOpen: false))
+            protection.exportPending()
+            await waitUntil { protection.savedCount == 1 && !protection.status.isExporting }
+
+            let clip = directories.protected.appendingPathComponent(id)
+            let manifest = clip.appendingPathComponent("clip.json")
+            let saved = try Data(contentsOf: manifest)
+            try FileManager.default.moveItem(at: manifest, to: directories.protected.appendingPathComponent(".\(id).clip.json"))
+            if !isHidden { try FileManager.default.removeItem(at: clip.appendingPathComponent(".hidden")) }
+            try setProtected(true, directories)
+            disk.isFull = true
+            protection = launch(directories, disk)
+            protection.exportPending()
+            XCTAssertEqual(videoFiles(in: directories.segments), ["b.mov"])
+
+            try setProtected(false, directories)
+            disk.isFull = false
+            disk.time += isRequested ? 1 : 30
+            if isRequested { protection.retryExports() } else { protection.exportPending() }
+            try assertIsRecovered(protection, ["b.mov"], directories)
+            XCTAssertEqual(try? Data(contentsOf: manifest), saved)
+        }
+    }
+
+    private struct Clip {
+        /// Where its manifest was, and what it said.
+        let manifest: URL, content: Data
+        /// To be saved, deleted, still in the loop's directory.
+        let names: [String]
+        var directory: URL { manifest.deletingLastPathComponent() }
+    }
+
+    @MainActor
+    private func makeClip(in directories: FootageDirectories) throws -> Clip {
+        let names = ["a.mov", "b.mov", "c.mov"]
+        let files = names.map(directories.segments.appendingPathComponent)
+        for file in files { try Data([1]).write(to: file) }
+        let (manifest, content) = try makeClip(of: files, lastIs: "pending", directories)
+        try FileManager.default.removeItem(at: manifest)
+        try SegmentTombstones(loopDirectory: directories.segments).add([names[1]])
+        return Clip(manifest: manifest, content: content, names: names)
+    }
+
+    /// A saved clip is due just when the deleted segment in it can be deleted. Its directory cannot be removed at first, but
+    /// could be a moment later, when the clip is to be written down.
+    @MainActor
+    func testADirectoryIsNotTriedTwiceAtTheSameTime() async throws {
+        let directories = try FootageDirectories()
+        defer { directories.remove() }
+        let clip = try makeClip(in: directories)
+        let disk = Disk()
+        disk.undeletable = [clip.names[1]]
+        let protection = launch(directories, disk) { _ in disk.isFull = true }
+        protection.saveIncomplete()
+        await waitUntil { protection.savedCount == 1 && !protection.status.isExporting }
+
+        disk.undeletable = []
+        try setProtected(true, directories)
+        disk.onWrite = { try self.setProtected(false, directories) }
+        disk.time = 29
+        protection.exportPending()
+        XCTAssertEqual(videoFiles(in: clip.directory), [clip.names[1]])
+        disk.time = 30
+        protection.exportPending()
+        XCTAssertEqual(videoFiles(in: directories.protected), [])
+        XCTAssertEqual(protection.status, FootageStatus(), "it is saved, and the other segment may be its")
+        XCTAssertFalse(protection.isIdle)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: clip.directory.path))
+
+        disk.onWrite = {}
+        try setProtected(false, directories)
+        disk.isFull = false
+        try clip.content.write(to: clip.manifest)
+        disk.time = 31
+        protection.exportPending()
+        XCTAssertEqual(protection.status, FootageStatus(incompleteClips: 1))
+        XCTAssertEqual(try protectedNames(directories), [clip.names[2]])
+    }
+
+    /// It takes two seconds to look through the disk before a directory cannot be removed: an empty one when the app is
+    /// launched, or one with nothing but a deleted segment in it right after that.
+    @MainActor
+    func testTheDelayBeginsWhenTheDirectoryCannotBeRemoved() async throws {
+        for isEmpty in [true, false] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let clip = try makeClip(in: directories)
+            for name in clip.names.prefix(isEmpty ? 2 : 1) {
+                try FileManager.default.removeItem(at: clip.directory.appendingPathComponent(name))
+            }
+            let disk = Disk()
+            try setProtected(true, directories)
+            if isEmpty { disk.delay = 2 }
+            let protection = launch(directories, disk, isRecovering: false)
+            if !isEmpty { disk.delay = 2 }
+            protection.recoverSegments(from: directories.segments)
+            XCTAssertEqual(disk.time, 2)
+            try setProtected(false, directories)
+            for time in [30, 31.5] {
+                disk.time = time
+                protection.exportPending()
+                XCTAssertEqual(protection.status, FootageStatus(incompleteClips: 1, emptyClips: 1))
+                XCTAssertEqual(videoFiles(in: directories.segments), [clip.names[2]])
+            }
+            disk.time = 32
+            protection.exportPending()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: clip.directory.path))
+            try assertIsRecovered(protection, [clip.names[2]], directories)
+        }
+    }
+}

@@ -71,6 +71,7 @@ final class FileProtectionManager: ObservableObject {
     private let now: () -> Date
     private let inspect: Inspector
     private let saveToPhotos: PhotoSaver
+    /// The `now` of its methods is not a value: they ask the clock themselves, also when something has just failed.
     private var footage: ProtectedFootage
     private var isExporting = false
     /// Whether no clip is being saved, and none will be before something else happens. `exportPending` decides that at once.

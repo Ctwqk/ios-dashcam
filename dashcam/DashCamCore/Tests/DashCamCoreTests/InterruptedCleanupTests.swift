@@ -1,0 +1,328 @@
+import XCTest
+@testable import DashCamCore
+
+/// What is left of a clip can be neither cleared away nor looked at for a while, next to a segment in the loop's directory.
+final class InterruptedCleanupTests: FootageTestCase {
+    private final class Clock: @unchecked Sendable {
+        var now = referenceDate
+        /// How long it takes to list the protected directory the next time.
+        var delay: TimeInterval = 0
+        /// How long it takes to find out the next time that the disk is full.
+        var writing: TimeInterval = 0
+    }
+
+    // MARK: - A manifest that cannot be read
+
+    /// Its only segment was empty, and that is on record before the clip is closed. Then nobody can read or write anything.
+    func testAManifestThatCannotBeReadIsNotGivenUpWhenAnEmptyClipIsClosed() throws {
+        for obstacle in Obstacle.allCases {
+            for isRelaunched in [true, false] {
+                var (footage, id) = try makeEmptyClip(obstacle)
+                let directory = protected.appendingPathComponent(id)
+                let recorded = try Data(contentsOf: manifest(of: id))
+                (faults.isManifestUnreadable, faults.isDiskFull) = (true, true)
+                footage.release(id, now: time(0))
+                XCTAssertEqual(try? Data(contentsOf: manifest(of: id)), recorded)
+
+                (faults.isManifestUnreadable, faults.isDiskFull) = (false, false)
+                if isRelaunched {
+                    if obstacle == .permission { try unblock(directory, obstacle) }
+                    footage = makeFootage()
+                }
+                try footage.recoverSegments(from: loop, now: time(1))
+                XCTAssertNil(footage.condition(of: id))
+                XCTAssertEqual([footage.recoveredSegments, footage.incompleteClips, footage.waitingClips], [1, 0, 0])
+                if !isRelaunched, obstacle == .permission { try unblock(directory, obstacle) }
+                XCTAssertNil(footage.next(now: time(31)))
+                XCTAssertNil(footage.nextRetry)
+                XCTAssertEqual(try contents(of: loop), [])
+                try cleanUp()
+            }
+        }
+    }
+
+    /// Only an unreadable manifest is in the way: either a new one takes its place, or it goes together with the directory.
+    func testAManifestThatCannotBeReadIsReplacedOrGoesWithItsDirectory() throws {
+        for (obstacle, isDiskFull) in [(Obstacle.hiddenFile, false), (.permission, false), (nil, true), (nil, false)] {
+            var (footage, id) = try makeEmptyClip(obstacle ?? .hiddenFile)
+            let directory = protected.appendingPathComponent(id)
+            if obstacle == nil { try unblock(directory, .hiddenFile) }
+            try damageManifest(of: id, "{")
+            (faults.isManifestUnreadable, faults.isDiskFull) = (true, isDiskFull)
+            footage.release(id, now: time(0))
+            (faults.isManifestUnreadable, faults.isDiskFull) = (false, false)
+            XCTAssertEqual(try ProtectedClipStore(directory: protected).list().finished, obstacle == nil ? [] : [id])
+            XCTAssertEqual(try contents(of: protected), obstacle == nil ? [] : [id])
+            if obstacle == .permission { try unblock(directory, .permission) }
+            try cleanUp()
+        }
+    }
+
+    /// It still says that the segment is awaited. That is put right when it can be read again.
+    func testAnOldManifestThatCannotBeReadIsClearedAwayLater() throws {
+        _ = try writeSegments(1)
+        var footage = makeFootage()
+        let id = try XCTUnwrap(footage.protect(
+            [.awaited(recording("seg_late.mov"))], metadata: metadata(), location: nil, now: time(0)
+        ))
+        let directory = protected.appendingPathComponent(id)
+        try block(directory, .hiddenFile)
+        (faults.isManifestUnreadable, faults.isDiskFull) = (true, true)
+        XCTAssertTrue(footage.add([.empty("seg_late.mov")], to: id, now: time(0)))
+        XCTAssertEqual(try manifestEntry("awaited", of: id), ["seg_late.mov"])
+        (faults.isManifestUnreadable, faults.isDiskFull) = (false, false)
+        XCTAssertNil(footage.next(now: time(30)))
+        XCTAssertNil(footage.condition(of: id))
+        XCTAssertNil(footage.nextRetry)
+        XCTAssertEqual(try ProtectedClipStore(directory: protected).list().finished, [id])
+    }
+
+    /// An open clip of which nothing is left but its manifest, whose directory cannot be removed.
+    private func makeEmptyClip(_ obstacle: Obstacle) throws -> (ProtectedFootage, String) {
+        _ = try writeSegments(1)
+        var footage = makeFootage()
+        let id = try XCTUnwrap(footage.protect(
+            [.awaited(recording("seg_late.mov"))], metadata: metadata(), location: nil, isOpen: true, now: time(0)
+        ))
+        try block(protected.appendingPathComponent(id), obstacle)
+        XCTAssertTrue(footage.add([.empty("seg_late.mov")], to: id, now: time(0)))
+        XCTAssertEqual(try ProtectedClipStore(directory: protected).list().finished, [id])
+        return (footage, id)
+    }
+
+    // MARK: - A manifest next to its directory
+
+    private enum Retry: CaseIterable { case due, requested }
+
+    /// The app was killed while the manifest was next to the directory, and at the next launch it cannot be moved back.
+    func testAManifestThatCannotBePutBackAtLaunchIsPutBackLater() throws {
+        for (retry, isHidden) in Retry.allCases.flatMap({ [($0, true), ($0, false)] }) {
+            let (id, saved) = try makeSavedClip()
+            let directory = protected.appendingPathComponent(id)
+            try FileManager.default.moveItem(at: manifest(of: id), to: aside(id))
+            if !isHidden { try unblock(directory, .hiddenFile) }
+            try block(directory, .permission)
+            faults.isDiskFull = true
+            var footage = makeFootage()
+            try footage.recoverSegments(from: loop, now: time(0))
+            XCTAssertNil(footage.next(now: time(0)))
+            XCTAssertEqual(footage.incompleteClips, 0, "it is known that nothing is left of the clip")
+            XCTAssertEqual(try Data(contentsOf: aside(id)), saved)
+            XCTAssertEqual(try contents(of: loop).count, 1)
+
+            try unblock(directory, .permission)
+            faults.isDiskFull = false
+            if retry == .requested { footage.retryNow(now: time(1)) }
+            XCTAssertNil(footage.next(now: time(retry == .requested ? 1 : 30)))
+            XCTAssertNil(footage.nextRetry)
+            XCTAssertEqual([footage.recoveredSegments, footage.incompleteClips], [1, 0])
+            XCTAssertEqual(try contents(of: loop), [])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: aside(id).path))
+            XCTAssertEqual(try Data(contentsOf: manifest(of: id)), saved)
+
+            _ = makeFootage()
+            XCTAssertEqual(FileManager.default.fileExists(atPath: directory.path), isHidden)
+            try cleanUp()
+        }
+    }
+
+    /// Neither can the directory be removed at the last moment, nor the manifest be moved back.
+    func testAManifestThatCannotBePutBackAtOnceStillCounts() throws {
+        let files = try writeSegments(2)
+        let clip = ProtectedClipStore(directory: protected).protect([files[0]], metadata: metadata()).clip
+        let (manifest, aside) = (manifest(of: clip.id), aside(clip.id))
+        let hidden = clip.directory.appendingPathComponent(".hidden")
+        let faults = faults
+        faults.unmovable = [aside.lastPathComponent]
+        var fileSystem = makeFileSystem()
+        let move = fileSystem.move
+        fileSystem.move = { file, destination in
+            try move(file, destination)
+            if file == manifest { try Data().write(to: hidden) }
+        }
+        var footage = ProtectedFootage(
+            store: ProtectedClipStore(directory: protected, fileSystem: fileSystem),
+            backoff: RetryBackoff(base: 30, cap: 1800), incompleteMessage: "incomplete", now: time(0)
+        )
+        try footage.recoverSegments(from: loop, now: time(0))
+        let offered = try XCTUnwrap(footage.next(now: time(0)))
+        try footage.saved(offered.files, of: offered, unreadable: nil, now: time(0))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: manifest.path))
+        XCTAssertNil(footage.condition(of: clip.id))
+        XCTAssertEqual([footage.recoveredSegments, footage.incompleteClips], [1, 0])
+
+        faults.unmovable = []
+        footage.retryNow(now: time(1))
+        XCTAssertNil(footage.nextRetry)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: manifest.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: aside.path))
+    }
+
+    /// An open clip goes on after its manifest could not be moved back: the new one counts, and the other one is deleted.
+    func testANewManifestReplacesTheOneNextToTheDirectory() throws {
+        var (footage, id) = try makeEmptyClip(.hiddenFile)
+        try FileManager.default.moveItem(at: manifest(of: id), to: aside(id))
+        XCTAssertTrue(footage.add([.awaited(recording("seg_next.mov"))], to: id, now: time(0)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: aside(id).path))
+        XCTAssertEqual(try reloaded(id).awaitedFiles, ["seg_next.mov"])
+    }
+
+    private func aside(_ id: String) -> URL { protected.appendingPathComponent(".\(id).clip.json") }
+
+    /// A clip that is over, but whose directory has a hidden file in it, its manifest, and another segment.
+    private func makeSavedClip() throws -> (id: String, manifest: Data) {
+        let files = try writeSegments(2)
+        var footage = makeFootage()
+        let id = try XCTUnwrap(protect([files[0]], in: &footage))
+        let clip = try XCTUnwrap(footage.next(now: time(0)))
+        try block(clip.directory, .hiddenFile)
+        try footage.saved(clip.files, of: clip, unreadable: nil, now: time(0))
+        return (id, try Data(contentsOf: manifest(of: id)))
+    }
+
+    // MARK: - One attempt at a time
+
+    /// The clip is due just when the last deleted segment in it can be deleted. Its directory cannot be removed at first, but
+    /// could be a moment later, when the clip is to be written down.
+    func testADirectoryIsNotTriedTwiceAtTheSameTime() throws {
+        let files = try writeSegments(3)
+        let (id, manifest) = try makeClip(files, unmoved: [files[2]], damage: nil, deleted: [files[1]])
+        let directory = protected.appendingPathComponent(id)
+        let (faults, path) = (faults, protected.path)
+        faults.undeletable = Set(names([files[1]]))
+        var fileSystem = makeFileSystem()
+        let write = fileSystem.write
+        fileSystem.write = { data, file in
+            if faults.undeletable.isEmpty {
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+            }
+            try write(data, file)
+        }
+        var footage = ProtectedFootage(
+            store: ProtectedClipStore(directory: protected, fileSystem: fileSystem),
+            backoff: RetryBackoff(base: 30, cap: 1800), incompleteMessage: "incomplete", now: time(0)
+        )
+        let clip = try approvedClip(in: &footage)
+        faults.isDiskFull = true
+        XCTAssertThrowsError(try footage.saved(clip.files, of: clip, unreadable: nil, now: time(0)))
+        XCTAssertEqual(try contents(of: directory), names([files[1]]))
+        XCTAssertEqual(footage.nextRetry, time(30))
+
+        faults.undeletable = []
+        try block(directory, .permission)
+        try assertNothingIsLetGo(&footage, files[2], deleted: [files[1]], now: 29)
+        XCTAssertEqual(try contents(of: directory), names([files[1]]))
+        try assertNothingIsLetGo(&footage, files[2], deleted: [files[1]], now: 30)
+        XCTAssertEqual(try contents(of: directory), [], "the deleted one is gone")
+        XCTAssertEqual(footage.nextRetry, time(90))
+
+        try unblock(directory, .permission)
+        faults.isDiskFull = false
+        try manifest.write(to: self.manifest(of: id))
+        XCTAssertNil(footage.next(now: time(31)))
+        XCTAssertEqual(names(try reloaded(id).files), names([files[2]]))
+        XCTAssertEqual([footage.recoveredSegments, footage.incompleteClips], [0, 1])
+    }
+
+    // MARK: - When a delay begins
+
+    private enum Attempt: CaseIterable {
+        /// An empty directory at launch, or one with nothing but a deleted segment in it.
+        case launch, deletion
+        /// The clip has just been saved, or was due once more, and that attempt itself takes a while.
+        case save, retry
+    }
+
+    /// It takes two seconds until the directory cannot be removed.
+    func testTheDelayBeginsWithTheFailure() throws {
+        for attempt in Attempt.allCases {
+            let clock = Clock()
+            let files = try writeSegments(3)
+            let (id, _) = try makeClip(files, unmoved: [files[2]], damage: nil, deleted: [files[1]])
+            let directory = protected.appendingPathComponent(id)
+            for file in files[0...1] where attempt == .launch || attempt == .deletion && file == files[0] {
+                try FileManager.default.removeItem(at: directory.appendingPathComponent(file.lastPathComponent))
+            }
+            if attempt == .launch || attempt == .deletion { try block(directory, .permission) }
+            if attempt == .launch { clock.delay = 2 }
+            var footage = makeFootage(clock)
+            if attempt == .deletion { clock.delay = 2 }
+            try footage.recoverSegments(from: loop, now: clock.now)
+            var due: TimeInterval = 32
+            if attempt == .save || attempt == .retry {
+                footage.approveIncomplete()
+                let clip = try XCTUnwrap(footage.next(now: clock.now))
+                try block(directory, .permission)
+                faults.isDiskFull = true
+                clock.delay = attempt == .save ? 2 : 0
+                XCTAssertThrowsError(try footage.saved(clip.files, of: clip, unreadable: nil, now: clock.now))
+            }
+            if attempt == .retry {
+                clock.now = time(30)
+                clock.writing = 2
+                XCTAssertNil(footage.next(now: clock.now))
+                due = 32 + 60
+            }
+            XCTAssertEqual(clock.now, time(due == 32 ? 2 : 32))
+            XCTAssertEqual(footage.nextRetry, time(due))
+
+            try unblock(directory, .permission)
+            for now in [due - 2, due - 0.5] {
+                clock.now = time(now)
+                try assertNothingIsLetGo(&footage, files[2], deleted: [files[1]], now: now)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path))
+            }
+            clock.now = time(due)
+            XCTAssertNil(footage.next(now: clock.now))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+            XCTAssertNil(footage.condition(of: id))
+            try cleanUp()
+        }
+    }
+
+    /// The same goes for a segment that cannot be moved, and for a clip that cannot be read.
+    func testTheDelayOfOtherFailuresBeginsWithThem() throws {
+        let clock = Clock()
+        let files = try writeSegments(1)
+        var footage = makeFootage(clock)
+        faults.unmovable = Set(names(files))
+        clock.delay = 2
+        let id = try XCTUnwrap(footage.protect(
+            [.file(files[0])], metadata: metadata(), location: nil, now: clock.now
+        ))
+        XCTAssertEqual(footage.condition(of: id), .retrying)
+        XCTAssertEqual(footage.nextRetry, time(32))
+
+        faults.unmovable = []
+        faults.unlistable = [id]
+        clock.delay = 2
+        footage = makeFootage(clock)
+        clock.delay = 2
+        try footage.recoverSegments(from: loop, now: clock.now)
+        XCTAssertEqual(clock.now, time(6))
+        XCTAssertEqual(footage.nextRetry, time(36))
+        faults.unlistable = []
+        clock.now = time(36)
+        XCTAssertEqual(footage.next(now: clock.now)?.files.count, 1)
+    }
+
+    private func makeFootage(_ clock: Clock) -> ProtectedFootage {
+        var fileSystem = makeFileSystem()
+        let (contents, write, name) = (fileSystem.contents, fileSystem.write, protected.lastPathComponent)
+        fileSystem.write = { data, file in
+            (clock.now, clock.writing) = (clock.now + clock.writing, 0)
+            try write(data, file)
+        }
+        fileSystem.contents = { url in
+            if url.lastPathComponent == name {
+                clock.now += clock.delay
+                clock.delay = 0
+            }
+            return try contents(url)
+        }
+        return ProtectedFootage(
+            store: ProtectedClipStore(directory: protected, fileSystem: fileSystem),
+            backoff: RetryBackoff(base: 30, cap: 1800), incompleteMessage: "incomplete", now: clock.now
+        )
+    }
+}

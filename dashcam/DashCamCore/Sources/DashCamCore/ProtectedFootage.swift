@@ -15,14 +15,17 @@ import Foundation
 ///
 /// What is known here about a clip counts more than its manifest, which may be damaged. The other way round it is only
 /// after a relaunch, and if the manifest could not be used then, but can be later.
+///
+/// `now` is asked again whenever something has failed: looking through the disk takes time, and a delay begins with the
+/// failure, not with the call that led to it.
 public struct ProtectedFootage: Sendable {
     /// Its `deleted` are the segments the user had deleted before this launch, or has since. Clips may still ask for them, or
     /// even have them.
     private var store: ProtectedClipStore
     private let backoff: RetryBackoff
     private let incompleteMessage: String
-    private var queue: ExportQueue
-    private var entries: [String: Entry] = [:]
+    private(set) var queue: ExportQueue
+    private(set) var entries: [String: Entry] = [:]
 
     /// Where an earlier session left segments, and those of them that may belong to a clip that cannot be read right now.
     private var leftoverDirectory: URL?
@@ -42,7 +45,7 @@ public struct ProtectedFootage: Sendable {
     private var accessRetry = AccessRetry()
 
     /// `incompleteMessage` is the `waitingReason` of a clip with segments that could not be moved so far.
-    public init(store: ProtectedClipStore, backoff: RetryBackoff, incompleteMessage: String, now: Date) {
+    public init(store: ProtectedClipStore, backoff: RetryBackoff, incompleteMessage: String, now: @autoclosure () -> Date) {
         self.store = store
         self.backoff = backoff
         self.incompleteMessage = incompleteMessage
@@ -51,28 +54,6 @@ public struct ProtectedFootage: Sendable {
         store.prepare()
         reload(now: now)
     }
-
-    // MARK: - State
-
-    public var waitingClips: Int { queue.waiting.count }
-    public var waitingReason: String? { queue.waitingReason }
-    /// Clips of which segments are missing, or may be. The user has to decide about them.
-    public var incompleteClips: Int { queue.incomplete.count }
-    /// Those of them of which there is something to save.
-    public var savableIncompleteClips: Int { queue.savableIncomplete.count }
-    /// Segments the user has to decide about, including those that could not be moved yet.
-    public var recoveredSegments: Int {
-        queue.recovered.reduce(0) { $0 + $1.files.count + $1.pendingFiles.count }
-    }
-    /// Whether the user wanted to delete a clip that is still here because that failed.
-    public var hasUndeletedClips: Bool { entries.values.contains(where: \.clip.isUndeleted) }
-    /// Those of them that lack nothing, and that the user can only delete or save. The others are among the incomplete, the
-    /// recovered or the unreadable ones.
-    public var undeletedClips: Int { queue.undeleted.count }
-    public var unreadableSegments: Int { queue.unreadable.reduce(0) { $0 + $1.files.count } }
-
-    /// `nil` if there is no such clip (any more).
-    public func condition(of id: String) -> Condition? { entries[id]?.condition }
 
     // MARK: - Protecting
 
@@ -87,7 +68,7 @@ public struct ProtectedFootage: Sendable {
     /// has got them from an earlier version. They stay on the list until no clip has or names them any more. If the list is
     /// damaged, they are offered again rather than lose others, but nothing of an earlier session is saved without it.
     @discardableResult
-    public mutating func recoverSegments(from directory: URL, now: Date) throws -> Int {
+    public mutating func recoverSegments(from directory: URL, now: @autoclosure () -> Date) throws -> Int {
         let before = segmentsOnDisk
         leftoverDirectory = directory
         let found = Result {
@@ -112,7 +93,7 @@ public struct ProtectedFootage: Sendable {
         metadata: ClipMetadata,
         location: ClipLocation?,
         isOpen: Bool = false,
-        now: Date
+        now: @autoclosure () -> Date
     ) -> String? {
         var entry = Entry(clip: store.newClip(metadata, location: location), isOpen: isOpen)
         entry.clip.isSealed = !isOpen
@@ -120,7 +101,7 @@ public struct ProtectedFootage: Sendable {
         return keep(entry, now: now)
     }
 
-    private mutating func keep(_ entry: Entry, now: Date) -> String? {
+    private mutating func keep(_ entry: Entry, now: () -> Date) -> String? {
         guard !entry.clip.expectedFiles.isEmpty else { return nil }
         let id = entry.clip.id
         entries[id] = entry
@@ -132,7 +113,7 @@ public struct ProtectedFootage: Sendable {
     /// Adds segments to a clip, or tells what became of those it was waiting for. The clip may be closed already.
     /// Returns `false`, and does nothing, if there is no such clip any more.
     @discardableResult
-    public mutating func add(_ parts: [ClipPart], to id: String, now: Date) -> Bool {
+    public mutating func add(_ parts: [ClipPart], to id: String, now: @autoclosure () -> Date) -> Bool {
         guard entries[id] != nil else { return false }
         entries[id]?.add(parts)
         archive(id, now: now)
@@ -140,7 +121,7 @@ public struct ProtectedFootage: Sendable {
     }
 
     /// No more footage is being added, except what the clip is waiting for. It is saved if nothing is missing.
-    public mutating func release(_ id: String, now: Date) {
+    public mutating func release(_ id: String, now: @autoclosure () -> Date) {
         guard entries[id]?.isOpen == true else { return }
         entries[id]?.close()
         queue.release(id)
@@ -150,18 +131,19 @@ public struct ProtectedFootage: Sendable {
     // MARK: - Saving
 
     /// The clip to save now. Clips with segments that were not moved yet get them first, or have to wait again.
-    public mutating func next(now: Date) -> ProtectedClip? {
+    public mutating func next(now: @autoclosure () -> Date) -> ProtectedClip? {
         withdrawTombstones()
         for id in entries.keys { note(id) }
         checkDeleted(now: now)
         // The user may have decided about what there is of it, but there may be more.
         takeOverManifests(now: now)
-        let isAccessDue = needsResolving && accessRetry.isDue(at: now)
-        if isAccessDue || nextCleanup.map({ $0 <= now }) == true { resolve(now: now, isRetry: isAccessDue) }
+        let start = now()
+        let isAccessDue = needsResolving && accessRetry.isDue(at: start)
+        if isAccessDue || nextCleanup.map({ $0 <= start }) == true { resolve(now: now, isRetry: isAccessDue) }
         // Putting a clip in order may tell whose the other segments are not.
         defer { recoverLeftovers(now: now) }
         var tried: Set<String> = []
-        while let clip = queue.next(now: now) {
+        while let clip = queue.next(now: start) {
             guard entries[clip.id]?.isRetrying == true else { return clip }
             // Without a delay between attempts the same clip would be offered forever.
             guard tried.insert(clip.id).inserted else { return nil }
@@ -178,7 +160,7 @@ public struct ProtectedFootage: Sendable {
 
     /// Makes everything that failed due right away. Only if the user has asked for it (`isRequested`), that includes saved clips
     /// that could not be cleared away: otherwise their manifests may need the time to come back.
-    public mutating func retryNow(now: Date, isRequested: Bool = true) {
+    public mutating func retryNow(now: @autoclosure () -> Date, isRequested: Bool = true) {
         resolve(now: now, isRequested: isRequested)
         queue.retryNow()
     }
@@ -202,7 +184,9 @@ public struct ProtectedFootage: Sendable {
     /// other files of `clip` cannot be played; they stay until the user discards them, which is possible once that is all
     /// there is of it. If deleting fails, the files are still not saved a second time. Without it, other files of the clip
     /// are still to be saved.
-    public mutating func saved(_ files: [URL], of clip: ProtectedClip, unreadable message: String?, now: Date) throws {
+    public mutating func saved(
+        _ files: [URL], of clip: ProtectedClip, unreadable message: String?, now: @autoclosure () -> Date
+    ) throws {
         // Its manifest may have come back in the meantime. Then there may be more of the clip than what was saved.
         if let entry = entries[clip.id], entry.isGuessed || entry.isUnresolved { takeOverManifests(now: now) }
         let isGuessed = entries[clip.id]?.isGuessed == true
@@ -222,24 +206,26 @@ public struct ProtectedFootage: Sendable {
             queue.succeeded(clip.id)
         }
         // If deleting what was saved before has failed, its manifest may only be out of reach for a while.
-        let isTooEarly = isGuessed && entries[clip.id]?.isWaiting(at: now) == true
+        let isTooEarly = isGuessed && entries[clip.id]?.isWaiting(at: now()) == true
         let removal = Result {
             try store.remove(files, from: current, accepting: clip.missingFiles, isGuessed: isGuessed, isTooEarly: isTooEarly)
         }
         // No access to `self` in the arguments of what changes an entry: that would overlap.
-        let delay = backoff
-        entries[clip.id]?.settle(removal, delay, now: now)
+        let (delay, end) = (backoff, now())
+        entries[clip.id]?.settle(removal, delay, now: end)
         reload(now: now)
         recoverLeftovers(now: now)
         try removal.get()
     }
 
-    public mutating func failed(_ clip: ProtectedClip, _ failure: ExportQueue.Failure, message: String, now: Date) {
+    public mutating func failed(
+        _ clip: ProtectedClip, _ failure: ExportQueue.Failure, message: String, now: @autoclosure () -> Date
+    ) {
         if failure == .unreadable {
             takeOverManifests(now: now)
             reject(clip.files, of: clip.id, message: message, now: now)
         } else {
-            queue.failed(clip.id, failure, message: message, now: now)
+            queue.failed(clip.id, failure, message: message, now: now())
         }
         reload(now: now)
     }
@@ -250,11 +236,11 @@ public struct ProtectedFootage: Sendable {
     // is among the `SegmentTombstones`, in case the app is killed. A clip that cannot be deleted stays, and still gets its late
     // segments, but is not saved any more, unless the user says so. It can be deleted another time.
 
-    public mutating func discardRecovered(now: Date) throws { try discard(queue.recovered, now: now) }
-    public mutating func discardIncomplete(now: Date) throws { try discard(queue.incomplete, now: now) }
-    public mutating func discardUndeleted(now: Date) throws { try discard(queue.undeleted, now: now) }
-    public mutating func discardFailed(now: Date) throws { try discard(queue.failed, now: now) }
-    public mutating func discardUnreadable(now: Date) throws {
+    public mutating func discardRecovered(now: @autoclosure () -> Date) throws { try discard(queue.recovered, now: now) }
+    public mutating func discardIncomplete(now: @autoclosure () -> Date) throws { try discard(queue.incomplete, now: now) }
+    public mutating func discardUndeleted(now: @autoclosure () -> Date) throws { try discard(queue.undeleted, now: now) }
+    public mutating func discardFailed(now: @autoclosure () -> Date) throws { try discard(queue.failed, now: now) }
+    public mutating func discardUnreadable(now: @autoclosure () -> Date) throws {
         // If a manifest is back that names more of a clip, that has to be looked at first.
         takeOverManifests(now: now)
         try discard(queue.unreadable, now: now)
@@ -265,23 +251,23 @@ public struct ProtectedFootage: Sendable {
     private var segmentsOnDisk: Int { entries.values.reduce(0) { $0 + $1.clip.files.count } }
 
     /// These files cannot be played. If there is, or will be, more of the clip, that is still to be saved.
-    private mutating func reject(_ files: [URL], of id: String, message: String, now: Date) {
+    private mutating func reject(_ files: [URL], of id: String, message: String, now: () -> Date) {
         entries[id]?.unplayable.formUnion(files.map(\.lastPathComponent))
         if entries[id]?.isUnplayable == false {
             queue.reopen(id)
         } else {
-            queue.failed(id, .unreadable, message: message, now: now)
+            queue.failed(id, .unreadable, message: message, now: now())
         }
     }
 
     /// Brings the clip's directory and manifest in line with what is known here, as far as possible at the moment.
-    private mutating func archive(_ id: String, now: Date) {
+    private mutating func archive(_ id: String, now: () -> Date) {
         guard let entry = entries[id] else { return }
         let result = store.add(entry.backlog, to: entry.clip)
         entries[id]?.update(result)
         reload(now: now)
         if entries[id]?.isRetrying == true {
-            queue.failed(id, .retryable, message: incompleteMessage, now: now)
+            queue.failed(id, .retryable, message: incompleteMessage, now: now())
         } else {
             queue.reset(id)
         }
@@ -304,14 +290,14 @@ public struct ProtectedFootage: Sendable {
     }
 
     /// If a manifest is back that could not be used so far, its clip gets the segments it names.
-    private mutating func takeOverManifests(now: Date) {
+    private mutating func takeOverManifests(now: () -> Date) {
         if entries.values.contains(where: \.isGuessed) { reload(now: now) }
         // This is no attempt to read what could not be read.
         if isResolvable { resolve(now: now, isRetry: false) }
     }
 
     /// Nothing of an earlier session is saved if the list of deleted segments cannot be read (any more).
-    private mutating func checkDeleted(now: Date) {
+    private mutating func checkDeleted(now: () -> Date) {
         guard let directory = leftoverDirectory, !isDeletedUnreadable,
               entries.values.contains(where: \.isFromEarlierSession) else { return }
         let known = store.deleted
@@ -321,13 +307,17 @@ public struct ProtectedFootage: Sendable {
 
     /// Finds out whose the segments of an earlier session are, as far as the clips can be read. A clip that could not be cleared
     /// away is left alone until it is due, whatever the reason for this is, unless the user has asked for it.
-    private mutating func resolve(now: Date, isRetry: Bool = true, isRequested: Bool = false) {
-        let waiting = isRequested ? [] : Set(entries.filter { $0.value.isWaiting(at: now) }.keys)
+    private mutating func resolve(now: () -> Date, isRetry: Bool = true, isRequested: Bool = false) {
+        let start = now()
+        let waiting = isRequested ? [] : Set(entries.filter { $0.value.isWaiting(at: start) }.keys)
         _ = try? store.adoptLooseFiles()
         let isListRead = leftoverDirectory.map { (try? readDeleted(for: $0)) != nil } ?? false
         let (clips, delay) = (store, backoff)
-        clips.removeDeleted(except: waiting)
-        for id in entries.keys where !waiting.contains(id) { entries[id]?.finish(in: clips, delay, now: now) }
+        let remaining = clips.removeDeleted(except: waiting)
+        for id in entries.keys where !waiting.contains(id) {
+            // One attempt at a time: a directory that has just refused to go is not tried again before its delay is over.
+            entries[id]?.finish(in: clips, delay, hasFailed: remaining.contains(id), now: now)
+        }
         leftovers.removeAll { clips.deleted.contains($0.lastPathComponent) }
         reload(now: now)
         if let directory = leftoverDirectory, isListRead {
@@ -343,14 +333,14 @@ public struct ProtectedFootage: Sendable {
         if !isInaccessible {
             accessRetry = AccessRetry()
         } else if isRetry || accessRetry.date == nil {
-            accessRetry.failed(delay, now: now)
+            accessRetry.failed(delay, now: now())
         }
         updateQueue()
         recoverLeftovers(now: now)
     }
 
     /// Makes a clip of the segments of an earlier session that belong to none, but only once that is certain.
-    private mutating func recoverLeftovers(now: Date) {
+    private mutating func recoverLeftovers(now: () -> Date) {
         guard !leftovers.isEmpty, !isStoreUnreadable, unreadable.isEmpty, deletedList != .unreadable,
               !entries.values.contains(where: { $0.isUnresolved || $0.isOwnerUnknown }) else { return }
         let files = store.inRecordingOrder(leftovers)
@@ -431,7 +421,7 @@ public struct ProtectedFootage: Sendable {
     }
 
     /// Goes on with the other clips if one cannot be deleted.
-    private mutating func discard(_ discarded: [ProtectedClip], now: Date) throws {
+    private mutating func discard(_ discarded: [ProtectedClip], now: () -> Date) throws {
         var firstError: Error?
         for clip in discarded {
             do {
@@ -454,7 +444,7 @@ public struct ProtectedFootage: Sendable {
 
     /// Reads the clips from disk again. One that cannot be read right now is not gone: it stays as it was known last, but
     /// without what the user has deleted.
-    private mutating func reload(now: Date) {
+    private mutating func reload(now: () -> Date) {
         let (deleted, delay) = (store.deleted, backoff)
         for id in entries.keys { entries[id]?.delete(deleted) }
         if let listing = try? store.list() {
@@ -478,7 +468,7 @@ public struct ProtectedFootage: Sendable {
             for clip in listing.clips where entries[clip.id] == nil {
                 entries[clip.id] = Entry(found: clip, isManifestLost: listing.unrecorded.contains(clip.id))
             }
-            for clip in listing.vacant where entries[clip.id] == nil { entries[clip.id] = Entry(vacant: clip, delay, now: now) }
+            for clip in listing.vacant where entries[clip.id] == nil { entries[clip.id] = Entry(vacant: clip, delay, now: now()) }
         } else {
             isStoreUnreadable = true
         }

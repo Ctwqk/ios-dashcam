@@ -139,7 +139,10 @@ that happens to another one, or to the list, makes it due sooner, only *Retry* d
 reach for a while. If that is back, it is used at once. After a relaunch, an empty directory that cannot be removed still
 counts as such a clip, and the attempt at launch is the first one that its delay counts from. You can delete it, too. A
 manifest that says that all is saved is never deleted before its directory is gone: it is only moved out of it for that
-moment, and back if the directory stays, which works on a full disk as well.
+moment, and back if the directory stays, which works on a full disk as well. If it cannot be moved back, it counts where it
+is, and that is tried again whenever the clip is looked at. Nor is a manifest deleted because it cannot be read: it may say
+just that. A delay begins when something fails, however long it took to get there, and until it is over the directory is not
+tried again.
 
 **Nothing of an earlier session is saved before it is in order.** That takes the list of deleted segments and the clip's
 directory: deleted segments are removed from the clip, and it gets those its manifest names. While the list cannot be read,
