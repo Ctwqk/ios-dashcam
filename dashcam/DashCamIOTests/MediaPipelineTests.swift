@@ -3,42 +3,11 @@ import DashCamCore
 import XCTest
 
 final class MediaPipelineTests: XCTestCase {
-    // MARK: - Protect first
-
-    @MainActor
-    func testProtectingTakesTheFootageOutOfTheLoop() async throws {
-        let directories = try Directories()
-        defer { directories.remove() }
-        let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments)
-        let protection = makeProtection(directories) { _ in XCTFail("nothing was exported yet") }
-        let before = [Segment(), Segment()]
-        for segment in before {
-            try Data([1]).write(to: directories.segments.appendingPathComponent(segment.filename))
-            loop.addSegment(segment)
-        }
-
-        let clip = try XCTUnwrap(loop.protectSegments(trigger: .collision, location: nil, in: protection))
-
-        XCTAssertTrue(loop.segments.isEmpty)
-        XCTAssertEqual(protection.status.waitingClips, 1)
-        // The segment with the impact joins the same clip; whatever the loop does later concerns neither.
-        let impact = Segment()
-        try Data([1]).write(to: directories.segments.appendingPathComponent(impact.filename))
-        loop.addSegment(impact)
-        let whole = try XCTUnwrap(
-            loop.protectSegments(trigger: .collision, location: nil, addingTo: clip, in: protection)
-        )
-        loop.updateMaxSegments(1)
-        loop.discardAllSegments()
-        XCTAssertEqual(whole.id, clip.id)
-        XCTAssertEqual(whole.files.map(\.lastPathComponent), (before + [impact]).map(\.filename))
-        XCTAssertTrue(whole.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directories.segments.path), [])
-    }
+    // MARK: - Saving
 
     @MainActor
     func testFootageOfAnEarlierSessionIsKeptUntilTheUserDecides() async throws {
-        let directories = try Directories()
+        let directories = try FootageDirectories()
         defer { directories.remove() }
         let leftover = try await writeSegment(in: directories.segments).0.outputURL
         var saved = 0
@@ -71,7 +40,7 @@ final class MediaPipelineTests: XCTestCase {
 
     @MainActor
     func testFailedSaveKeepsTheFootageAndStaysVisibleUntilARetrySucceeds() async throws {
-        let directories = try Directories()
+        let directories = try FootageDirectories()
         defer { directories.remove() }
         let first = try await writeSegment(in: directories.segments).0.outputURL
         let second = try await writeSegment(in: directories.segments).0.outputURL
@@ -111,7 +80,7 @@ final class MediaPipelineTests: XCTestCase {
 
     @MainActor
     func testFailedSaveIsRetriedWithoutTheUser() async throws {
-        let directories = try Directories()
+        let directories = try FootageDirectories()
         defer { directories.remove() }
         let segment = try await writeSegment(in: directories.segments).0.outputURL
         var attempts = 0
@@ -127,7 +96,7 @@ final class MediaPipelineTests: XCTestCase {
 
     @MainActor
     func testDamagedSegmentStaysOnDiskAndDoesNotBlockTheOthers() async throws {
-        let directories = try Directories()
+        let directories = try FootageDirectories()
         defer { directories.remove() }
         let good = try await writeSegment(in: directories.segments).0.outputURL
         let damaged = directories.segments.appendingPathComponent(Segment().filename)
@@ -147,13 +116,12 @@ final class MediaPipelineTests: XCTestCase {
 
     @MainActor
     func testClipIsNotSavedBeforeTheImpactSegmentIsInIt() async throws {
-        let directories = try Directories()
+        let directories = try FootageDirectories()
         defer { directories.remove() }
         let segment = try await writeSegment(in: directories.segments).0.outputURL
         var saved = 0
         let protection = makeProtection(directories) { _ in saved += 1 }
-        let clip = try XCTUnwrap(protect([segment], in: protection))
-        protection.hold(clip)
+        let clip = try XCTUnwrap(protect([segment], in: protection, isComplete: false))
         protection.retryExports()
         XCTAssertFalse(protection.status.isExporting)
         protection.release(clip)
@@ -232,64 +200,6 @@ final class MediaPipelineTests: XCTestCase {
     }
 
     // MARK: - Helpers
-
-    private struct Directories {
-        let root: URL
-        var segments: URL { root.appendingPathComponent("segments") }
-        var protected: URL { root.appendingPathComponent("protected") }
-        var exports: URL { root.appendingPathComponent("exports") }
-
-        init() throws {
-            root = FileManager.default.temporaryDirectory
-                .appendingPathComponent("pu-review-iosdashcam-tests-\(UUID().uuidString)")
-            try FileManager.default.createDirectory(at: segments, withIntermediateDirectories: true)
-        }
-
-        func remove() {
-            try? FileManager.default.removeItem(at: root)
-        }
-    }
-
-    /// Saves to `save` instead of Photos, which would need a permission.
-    @MainActor
-    private func makeProtection(
-        _ directories: Directories,
-        _ save: @escaping (URL) throws -> Void
-    ) -> FileProtectionManager {
-        FileProtectionManager(
-            directory: directories.protected,
-            exportDirectory: directories.exports,
-            backoff: RetryBackoff(base: 0.02, cap: 0.1),
-            saveToPhotos: { file, _, _ in try save(file) }
-        )
-    }
-
-    @MainActor
-    @discardableResult
-    private func protect(_ files: [URL], in protection: FileProtectionManager) -> ProtectedClip? {
-        let metadata = ClipMetadata(trigger: .manual, startDate: Date(), segmentCount: files.count, duration: 1)
-        return protection.protect(files, metadata: metadata, location: nil).clip
-    }
-
-    private func videoFiles(in directory: URL) -> [String] {
-        let paths = FileManager.default.enumerator(atPath: directory.path)?.allObjects as? [String] ?? []
-        return paths.filter { $0.hasSuffix(".mov") || $0.hasSuffix(".mp4") }.map { ($0 as NSString).lastPathComponent }
-    }
-
-    @MainActor
-    private func waitUntil(line: UInt = #line, _ condition: () -> Bool) async {
-        for _ in 0..<500 where !condition() {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTAssertTrue(condition(), "timed out", line: line)
-    }
-
-    private func makeDirectory() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("pu-review-iosdashcam-tests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory
-    }
 
     private func writeSegment(
         in directory: URL,

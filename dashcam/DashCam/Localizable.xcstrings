@@ -308,6 +308,38 @@
         }
       }
     },
+    "error.readFailed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A video file cannot be read right now"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂时无法读取视频文件"
+          }
+        }
+      }
+    },
+    "error.segmentsNotProtected" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some segments are not protected yet"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分片段尚未受到保护"
+          }
+        }
+      }
+    },
     "error.unreadable" : {
       "localizations" : {
         "en" : {
@@ -989,22 +1021,6 @@
         }
       }
     },
-    "status.collisionSaveFailed" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Collision save failed"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "碰撞保存失败"
-          }
-        }
-      }
-    },
     "status.collisionSaving" : {
       "localizations" : {
         "en" : {
@@ -1065,22 +1081,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已保存 %lld 段合并视频到相册"
-          }
-        }
-      }
-    },
-    "status.saveFailed" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Save failed"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "保存失败"
           }
         }
       }

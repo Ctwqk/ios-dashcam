@@ -40,7 +40,8 @@ simulator has no camera, so the live preview is replaced by the app's "camera un
   (minimum 15 fps) under serious thermal pressure.
 - **Interruptions**: moving to the background, a phone call, another app taking the microphone, etc. pause recording
   (the current segment is finalized); it resumes automatically when the app is active again. After 10 minutes of pause
-  GPS and motion sensing stop to save the battery. Repeated camera errors are retried with a growing delay (1 to 60 s).
+  GPS and motion sensing stop to save the battery, and at once if recording cannot be resumed. Repeated camera errors
+  are retried with a growing delay (1 to 60 s).
 - **Metadata**: saved clips get the start time of the footage as their creation date and, when GPS has a fix, its location.
 - English and Simplified Chinese strings.
 
@@ -61,7 +62,7 @@ flowchart LR
 
     subgraph Loop buffer
         WR -- "finished segment" --> LBM["LoopBufferManager<br/>(files on disk)"]
-        LBM --- LB[["LoopBuffer<br/>eviction + holds"]]
+        LBM --- LB[["LoopBuffer<br/>eviction"]]
     end
 
     subgraph Event detector
@@ -76,7 +77,7 @@ flowchart LR
     VM -- "rotate segment now" --> REC
     VM -- "protect" --> LBM
     LBM -- "move files" --> EXP["FileProtectionManager<br/>merge (AVMutableComposition) + save"]
-    EXP --- PCS[["ProtectedClipStore, ExportQueue<br/>clips on disk, retries"]]
+    EXP --- PCS[["ProtectedFootage<br/>clips on disk, retries"]]
     EXP --> PH[("Photos library")]
     SM -- "free space samples" --> LBM
     GPS["SpeedTracker<br/>CoreLocation"] --> VM
@@ -94,9 +95,12 @@ Writer results are delivered in recording order, and stop waits for every pendin
 discarding. Session configuration and thermal changes run on a separate session queue; UI state lives on the main actor.
 
 **Exports never read the loop's files.** Merging a 6-hour buffer can take longer than a segment lasts, so the files are
-moved to `protected/<clip>/` first and merged from there. `clip.json` next to them records the trigger, the start time and
-the location; a clip whose manifest is missing is still found. If a file cannot be moved, `LoopBuffer` puts a
-*hold* on it, so that the loop does not delete it. The merged copy is written to the temporary directory.
+moved to `protected/<clip>/` first and merged from there. `clip.json` next to them records the trigger, the start time
+and the location; a clip whose manifest is missing is still found. From the start of a save until its end, segments that
+are finished go straight into the clip, so a full or shrinking loop cannot drop any. A file that cannot be moved leaves
+the loop as well, so that it is not deleted: `ProtectedFootage` keeps it with its clip, the HUD says that the clip is
+incomplete, and nothing of it is saved until a retry has moved the rest. The merged copy is written to the temporary
+directory.
 
 ## Permissions
 
@@ -128,8 +132,8 @@ contains the original author's team ID). The camera, motion sensors and GPS only
 
 ## Tests
 
-The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 99 XCTest cases).
-Another 17 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
+The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 113 XCTest cases).
+Another 24 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
 
 ```bash
 make test-core        # swift test on the macOS host (also works on Linux: cd dashcam/DashCamCore && swift test)
@@ -139,16 +143,17 @@ make lint             # SwiftLint (config in .swiftlint.yml)
 make screenshots      # build, launch in a simulator, write build/screenshots/*.png
 ```
 
-What the tests cover: loop-buffer eviction order and limits, export holds (including overlapping exports); collision
-threshold, de-duplication of one impact sampled at 50 Hz, and the debounce window; storage quota maths (how many segments
-to drop for a given shortfall); protecting, recovering and removing clips on disk; export order, retry delays and
-what waits for the user; file-name format, round-trip parsing and rejection of foreign
-files; configuration persistence and range validation; encoder bit-rate based size estimates; thermal frame-rate
-throttling; clip metadata; out-of-order writer completion and stop barriers.
+What the tests cover: loop-buffer eviction order and limits; collision threshold, de-duplication of one impact sampled
+at 50 Hz, and the debounce window; storage quota maths (how many segments to drop for a given shortfall); protecting,
+recovering and removing clips on disk, also when files cannot be moved or directories cannot be read; when sensors stop
+during a pause; export order, retry delays and what waits for the user; file-name format, round-trip parsing and
+rejection of foreign files; configuration persistence and range validation; encoder bit-rate based size estimates;
+thermal frame-rate throttling; clip metadata; out-of-order writer completion and stop barriers.
 The simulator adapter tests verify playable H.264 output, a two-segment passthrough merge, rejection of corrupt input,
-an unfinished segment that is still playable, protecting out of the loop, recovery at launch, failed saves that keep the
-footage and are retried, damaged segments, overlapping interruptions, cancelled restarts, observer registration, and
-runtime-error pausing and back-off.
+an unfinished segment that is still playable, protecting out of the loop (full, shrinking), clips that lack their impact
+segment, recovery at launch, failed saves that keep the footage and are retried, damaged segments and ones that cannot
+be read for a moment, overlapping interruptions, cancelled restarts, observer registration, and runtime-error pausing
+and back-off.
 
 ## Project layout
 
@@ -184,7 +189,8 @@ docs/              screenshots captured by CI
 - **Sensor timestamps for debouncing.** The collision policy uses the sensor's monotonic timestamps instead of `Date()`,
   which keeps it deterministic and unit-testable.
 - **Keep footage if the save fails.** Only segments that are in Photos are removed. A segment that cannot be played does
-  not block the others: it is reported and stays on disk until the user deletes it. A crash between saving and
+  not block the others: it is reported and stays on disk until the user deletes it. An error that says nothing about the
+  file itself (the media services were reset) is not damage: the whole clip is retried. A crash between saving and
   removing can put a clip into Photos twice, but never loses it.
 
 ## Known limitations and roadmap
@@ -212,7 +218,7 @@ Verified in CI on a `macos-latest` runner (Xcode 26.6, iOS 26.5 SDK), before pro
 - SwiftLint reports no violations;
 - the app installs and launches in the simulator and renders the HUD and the Settings sheet (screenshots above).
 
-Protect-first saving, recovery and the retries have only been run on Linux so far: the 99 core tests, and the app layer
+Protect-first saving, recovery and the retries have only been run on Linux so far: the 113 core tests, and the app layer
 compiled against stand-ins for Apple's frameworks. They still need a CI run, and a real crash on a real iPhone.
 
 **Not verified on hardware.** Neither CI nor this review had an iPhone. Live camera/audio capture, HEVC encoding,

@@ -35,10 +35,14 @@ final class FileProtectionManager: ObservableObject {
     /// Puts a video file into Photos.
     typealias PhotoSaver = (_ file: URL, _ creationDate: Date, _ location: CLLocation?) async throws -> Void
 
+    /// Tells whether a video file can be played. Throws if that cannot be told at the moment.
+    typealias Inspector = (_ file: URL) async throws -> Bool
+
     enum SaveError: Error {
         case mergeFailed
         case photosAccessDenied
         case photosSaveFailed
+        case readFailed
         case unreadable
 
         var message: String {
@@ -46,13 +50,14 @@ final class FileProtectionManager: ObservableObject {
             case .mergeFailed: return NSLocalizedString("error.mergeFailed", comment: "")
             case .photosAccessDenied: return NSLocalizedString("error.photosAccessDenied", comment: "")
             case .photosSaveFailed: return NSLocalizedString("error.photosSaveFailed", comment: "")
+            case .readFailed: return NSLocalizedString("error.readFailed", comment: "")
             case .unreadable: return NSLocalizedString("error.unreadable", comment: "")
             }
         }
 
         var failure: ExportQueue.Failure {
             switch self {
-            case .mergeFailed, .photosSaveFailed: return .retryable
+            case .mergeFailed, .photosSaveFailed, .readFailed: return .retryable
             case .photosAccessDenied: return .needsUser
             case .unreadable: return .unreadable
             }
@@ -72,10 +77,10 @@ final class FileProtectionManager: ObservableObject {
     var onExportFinished: ((ProtectedClip, Int) -> Void)?
 
     private let fileManager = FileManager.default
-    private let store: ProtectedClipStore
     private let exportDirectory: URL
+    private let inspect: Inspector
     private let saveToPhotos: PhotoSaver
-    private var queue: ExportQueue
+    private var footage: ProtectedFootage
     private var isExporting = false
     private var retryGeneration = 0
 
@@ -83,56 +88,66 @@ final class FileProtectionManager: ObservableObject {
         directory: URL = FileProtectionManager.protectedDirectory,
         exportDirectory: URL = FileManager.default.temporaryDirectory.appendingPathComponent("dashcam-export"),
         backoff: RetryBackoff = RetryBackoff(base: 30, cap: 1800),
+        fileSystem: ClipFileSystem = .live,
+        inspect: @escaping Inspector = FileProtectionManager.isPlayable,
         saveToPhotos: @escaping PhotoSaver = FileProtectionManager.saveFileToPhotos
     ) {
-        self.store = ProtectedClipStore(directory: directory)
         self.exportDirectory = exportDirectory
+        self.inspect = inspect
         self.saveToPhotos = saveToPhotos
-        self.queue = ExportQueue(backoff: backoff)
+        self.footage = ProtectedFootage(
+            store: ProtectedClipStore(directory: directory, fileSystem: fileSystem),
+            backoff: backoff,
+            incompleteMessage: NSLocalizedString("error.segmentsNotProtected", comment: "")
+        )
 
         // Only merged copies are ever written there; their segments are still in the store.
         try? fileManager.removeItem(at: exportDirectory)
-
-        // Never clear the store itself: what an earlier session left in it is footage that is not in Photos yet.
-        store.prepare()
-        store.adoptLooseFiles()
-        reload()
+        publish()
     }
 
     // MARK: - Protect
 
     /// Takes over the segments an earlier session left in the loop's directory. Call before recording starts.
     func recoverSegments(from directory: URL) {
-        if let clip = store.recoverSegments(from: directory) {
-            Log.storage.notice("recovered \(clip.files.count) segment(s) from an earlier session")
+        do {
+            let count = try footage.recoverSegments(from: directory, now: Date())
+            if count > 0 { Log.storage.notice("recovered \(count) segment(s) from an earlier session") }
+        } catch {
+            Log.storage.error("could not look for footage of an earlier session: \(error.localizedDescription)")
         }
-        reload()
+        publish()
     }
 
-    /// Moves finished segments into protected storage, as a new clip or at the end of `clip`.
+    /// Takes over finished segments, as a new clip or as part of clip `id`, which is then held until `release`.
+    /// Returns the clip's id. Files that cannot be moved to protected storage now are tried again before it is saved.
     func protect(
         _ files: [URL],
         metadata: ClipMetadata,
         location: CLLocation?,
-        addingTo clip: ProtectedClip? = nil
-    ) -> ProtectedClipStore.ProtectResult {
-        let result: ProtectedClipStore.ProtectResult
-        if let clip {
-            result = store.add(files, to: clip)
-        } else {
-            result = store.protect(files, metadata: metadata, location: location.map(ClipLocation.init))
+        addingTo id: String? = nil
+    ) -> String? {
+        let id = footage.protect(
+            files, metadata: metadata, location: location.map(ClipLocation.init), addingTo: id, now: Date()
+        )
+        if let id {
+            footage.hold(id)
+            if footage.isIncomplete(id) {
+                Log.storage.error("some segments could not be moved to protected storage")
+            }
         }
-        reload()
-        return result
+        publish()
+        return id
     }
 
-    /// Keeps a clip from being saved while more footage is still being added to it.
-    func hold(_ clip: ProtectedClip) {
-        queue.hold(clip.id)
+    /// Lets a clip be saved: no more footage is being added to it.
+    func release(_ id: String) {
+        footage.release(id)
     }
 
-    func release(_ clip: ProtectedClip) {
-        queue.release(clip.id)
+    /// Whether the clip lacks segments that could not be moved to protected storage yet.
+    func isIncomplete(_ id: String) -> Bool {
+        footage.isIncomplete(id)
     }
 
     // MARK: - Save
@@ -140,7 +155,8 @@ final class FileProtectionManager: ObservableObject {
     /// Saves everything that is due. Does nothing if a save is running; it goes on with the rest by itself.
     func exportPending() {
         guard !isExporting else { return }
-        guard let clip = queue.next(now: Date()) else {
+        guard let clip = footage.next(now: Date()) else {
+            publish()
             scheduleRetry()
             return
         }
@@ -154,12 +170,12 @@ final class FileProtectionManager: ObservableObject {
 
     /// Tries failed clips again without waiting for their delay.
     func retryExports() {
-        queue.retryNow()
+        footage.retryNow()
         exportPending()
     }
 
     func saveRecovered() {
-        queue.approveRecovered()
+        footage.approveRecovered()
         publish()
         exportPending()
     }
@@ -167,15 +183,15 @@ final class FileProtectionManager: ObservableObject {
     // MARK: - Discard (only on the user's request)
 
     func discardRecovered() {
-        discard(queue.recovered)
+        discard { try $0.discardRecovered() }
     }
 
     func discardFailed() {
-        discard(queue.failed)
+        discard { try $0.discardFailed() }
     }
 
     func discardUnreadable() {
-        discard(queue.unreadable)
+        discard { try $0.discardUnreadable() }
     }
 
     // MARK: - Private: Export
@@ -187,27 +203,23 @@ final class FileProtectionManager: ObservableObject {
         case .success(let saved):
             savedSegments = saved.files.count
             savedCount += 1
-            if saved.unreadableCount > 0 {
-                queue.failed(clip.id, .unreadable, message: SaveError.unreadable.message, now: Date())
-            } else {
-                queue.succeeded(clip.id)
-            }
+            let message = saved.unreadableCount > 0 ? SaveError.unreadable.message : nil
             do {
-                try store.remove(saved.files, from: clip)
+                try footage.saved(saved.files, of: clip, unreadable: message, now: Date())
             } catch {
                 Log.storage.error("could not delete a saved clip: \(error.localizedDescription)")
             }
         case .failure(let error):
-            queue.failed(clip.id, error.failure, message: error.message, now: Date())
+            footage.failed(clip, error.failure, message: error.message, now: Date())
         }
-        reload()
+        publish()
         onExportFinished?(clip, savedSegments)
         exportPending()
     }
 
     private func scheduleRetry() {
         retryGeneration += 1
-        guard let date = queue.nextRetry else { return }
+        guard let date = footage.nextRetry else { return }
         let generation = retryGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, date.timeIntervalSinceNow)) { [weak self] in
             guard let self, self.retryGeneration == generation else { return }
@@ -219,8 +231,14 @@ final class FileProtectionManager: ObservableObject {
     /// within its first second, must not keep the others out of Photos; it is reported and stays on disk.
     private func export(_ clip: ProtectedClip) async -> Result<SavedFiles, SaveError> {
         var playable: [URL] = []
-        for file in clip.files where await isPlayable(file) {
-            playable.append(file)
+        do {
+            for file in clip.files where try await inspect(file) {
+                playable.append(file)
+            }
+        } catch {
+            // Not a damaged file: the clip is tried again as a whole.
+            Log.storage.error("could not read a segment: \(error.localizedDescription)")
+            return .failure(.readFailed)
         }
         guard !playable.isEmpty else { return .failure(.unreadable) }
 
@@ -247,38 +265,45 @@ final class FileProtectionManager: ObservableObject {
         }
     }
 
-    private func isPlayable(_ file: URL) async -> Bool {
-        let asset = AVURLAsset(url: file)
-        guard let tracks = try? await asset.loadTracks(withMediaType: .video), !tracks.isEmpty,
-              let duration = try? await asset.load(.duration) else { return false }
-        return duration.seconds > 0
+    /// Only errors that are about the content of the file mean that it is damaged. Any other one, such as a reset of the
+    /// media services, says nothing about it.
+    static func isPlayable(_ file: URL) async throws -> Bool {
+        // What a segment cut off before its first write leaves behind.
+        if try file.resourceValues(forKeys: [.fileSizeKey]).fileSize == 0 { return false }
+        do {
+            let asset = AVURLAsset(url: file)
+            guard try await !asset.loadTracks(withMediaType: .video).isEmpty else { return false }
+            return try await asset.load(.duration).seconds > 0
+        } catch let error where isDamage(error) {
+            return false
+        }
+    }
+
+    static func isDamage(_ error: Error) -> Bool {
+        switch (error as? AVError)?.code {
+        case .fileFormatNotRecognized, .fileFailedToParse, .invalidSourceMedia, .decodeFailed: return true
+        default: return false
+        }
     }
 
     // MARK: - Private: State
 
-    private func discard(_ clips: [ProtectedClip]) {
-        for clip in clips {
-            do {
-                try store.discard(clip)
-            } catch {
-                Log.storage.error("could not discard a clip: \(error.localizedDescription)")
-            }
+    private func discard(_ discard: (inout ProtectedFootage) throws -> Void) {
+        do {
+            try discard(&footage)
+        } catch {
+            Log.storage.error("could not discard a clip: \(error.localizedDescription)")
         }
-        reload()
-    }
-
-    private func reload() {
-        queue.update(store.clips())
         publish()
     }
 
     private func publish() {
         status = FootageStatus(
-            waitingClips: queue.waiting.count,
+            waitingClips: footage.waitingClips,
             isExporting: isExporting,
-            waitingReason: queue.waitingReason,
-            recoveredSegments: queue.recovered.reduce(0) { $0 + $1.files.count },
-            unreadableSegments: queue.unreadable.reduce(0) { $0 + $1.files.count }
+            waitingReason: footage.waitingReason,
+            recoveredSegments: footage.recoveredSegments,
+            unreadableSegments: footage.unreadableSegments
         )
     }
 

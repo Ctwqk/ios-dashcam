@@ -34,6 +34,26 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
     public let trigger: ClipMetadata.Trigger
     public let startDate: Date
     public let location: ClipLocation?
-    /// Segment files in playback order. Never empty.
+    /// Segment files in playback order. Empty only while none of them could be moved here yet (see `pendingFiles`).
     public let files: [URL]
+    /// Names of segments that belong to the clip but could not be moved out of the loop's directory yet.
+    public let pendingFiles: [String]
+
+    public init(
+        id: String,
+        directory: URL,
+        trigger: ClipMetadata.Trigger,
+        startDate: Date,
+        location: ClipLocation?,
+        files: [URL],
+        pendingFiles: [String] = []
+    ) {
+        self.id = id
+        self.directory = directory
+        self.trigger = trigger
+        self.startDate = startDate
+        self.location = location
+        self.files = files
+        self.pendingFiles = pendingFiles
+    }
 }

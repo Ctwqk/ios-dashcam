@@ -25,6 +25,16 @@ final class LoopBufferManager: ObservableObject {
     private let storagePolicy: StoragePolicy
     private let fileManager = FileManager.default
 
+    /// The clip that is being put together. While there is one, segments do not stay in the loop.
+    private struct OpenClip {
+        let trigger: ClipMetadata.Trigger
+        let location: CLLocation?
+        let protection: FileProtectionManager
+        /// `nil` until there is a segment in it.
+        var id: String?
+    }
+    private var openClip: OpenClip?
+
     /// Background queue for all file I/O (delete, create directory, etc.)
     private let ioQueue = DispatchQueue(label: "com.dashcam.loopbuffer.io", qos: .utility)
 
@@ -51,6 +61,7 @@ final class LoopBufferManager: ObservableObject {
 
     func addSegment(_ segment: Segment) {
         delete(buffer.append(segment))
+        moveToOpenClip()
         publish()
     }
 
@@ -76,42 +87,42 @@ final class LoopBufferManager: ObservableObject {
 
     // MARK: - Protect
 
-    /// Moves every finished segment out of the loop and into protected storage, so that nothing the loop does from now
-    /// on can delete it. With `clip`, the segments are added to that clip. Returns the clip they are in, or `nil`
-    /// if none could be moved.
+    /// Moves every finished segment out of the loop and into a protected clip, so that nothing the loop does from now on
+    /// can delete it. Each segment added until `endClip` follows at once: it neither pushes an older one out of a
+    /// full loop, nor can it be pushed out itself. The clip is not saved to Photos before it ends.
+    ///
+    /// If a clip is open already, the segments are going into that one, and this does nothing.
     ///
     /// The files are renamed, not copied, so this is fast enough for the main thread and works on a full disk.
-    @discardableResult
-    func protectSegments(
-        trigger: ClipMetadata.Trigger,
-        location: CLLocation?,
-        addingTo clip: ProtectedClip? = nil,
-        in protection: FileProtectionManager
-    ) -> ProtectedClip? {
-        let available = buffer.segments.filter { fileManager.fileExists(atPath: url(for: $0).path) }
-        guard let metadata = ClipMetadata.make(trigger: trigger, segments: available) else { return nil }
-
-        let result = protection.protect(
-            available.map(url(for:)), metadata: metadata, location: location, addingTo: clip
-        )
-        let unmoved = Set(result.unmoved.map(\.lastPathComponent))
-        let moved = available.filter { !unmoved.contains($0.filename) }.map(\.id)
-        // Their files are no longer here, so there is nothing to delete.
-        buffer.remove(moved)
-        buffer.release(moved)
-
-        // A file that could not be moved stays in the loop's directory, but the loop must not delete it. The next
-        // save tries again, and otherwise it is recovered at the next launch.
-        let stuck = available.filter { unmoved.contains($0.filename) }.map(\.id)
-        if !stuck.isEmpty {
-            Log.storage.error("\(stuck.count) segment(s) could not be moved to protected storage")
-            buffer.hold(stuck)
-        }
+    func beginClip(_ trigger: ClipMetadata.Trigger, location: CLLocation?, in protection: FileProtectionManager) {
+        guard openClip == nil else { return }
+        openClip = OpenClip(trigger: trigger, location: location, protection: protection)
+        moveToOpenClip()
         publish()
-        return result.clip
+    }
+
+    /// Closes the clip begun for `trigger` and lets it be saved. Returns its id, or `nil` if no such clip is open or
+    /// there was no footage for it.
+    @discardableResult
+    func endClip(_ trigger: ClipMetadata.Trigger) -> String? {
+        guard let clip = openClip, clip.trigger == trigger else { return nil }
+        openClip = nil
+        if let id = clip.id { clip.protection.release(id) }
+        return clip.id
     }
 
     // MARK: - Private
+
+    /// Hands all segments over to the open clip. Those whose files cannot be moved right now are its business as well:
+    /// `ProtectedFootage` keeps track of them, and the loop cannot delete what it does not know.
+    private func moveToOpenClip() {
+        guard let clip = openClip else { return }
+        let segments = buffer.removeAll().filter { fileManager.fileExists(atPath: url(for: $0).path) }
+        guard let metadata = ClipMetadata.make(trigger: clip.trigger, segments: segments) else { return }
+        openClip?.id = clip.protection.protect(
+            segments.map(url(for:)), metadata: metadata, location: clip.location, addingTo: clip.id
+        )
+    }
 
     private func url(for segment: Segment) -> URL {
         directory.appendingPathComponent(segment.filename)

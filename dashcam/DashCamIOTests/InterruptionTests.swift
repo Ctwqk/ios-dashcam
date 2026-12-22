@@ -120,33 +120,85 @@ final class InterruptionTests: XCTestCase {
         service.onShouldStop = { stopped.fulfill() }
         service.startObserving()
         service.setRecordingActive(true)
-        let error = NSError(domain: AVFoundationErrorDomain, code: AVError.mediaServicesWereReset.rawValue)
-        center.post(name: .AVCaptureSessionRuntimeError, object: session, userInfo: [AVCaptureSessionErrorKey: error])
+        postRuntimeError(session, center: center)
         await fulfillment(of: [stopped], timeout: 1)
         service.stopObserving()
     }
 
-    func testRepeatedRuntimeErrorsWaitLongerBeforeEachRestart() async {
+    func testRepeatedRuntimeErrorsWaitLongerUntilTheCameraWasStable() async {
         let center = NotificationCenter()
         let session = AVCaptureSession()
+        let clock = ManualClock()
         let service = AutoRestartService(
-            session: session, notificationCenter: center, recoveryDelay: 0,
-            runtimeBackoff: RetryBackoff(base: 0.1, cap: 0.4), applicationIsActive: { true }
+            session: session, notificationCenter: center, recoveryDelay: 0.5,
+            runtimeBackoff: RetryBackoff(base: 0.1, cap: 0.4),
+            now: { clock.now }, schedule: { clock.pending.append(($0, $1)) }, applicationIsActive: { true }
+        )
+        var restarts = 0
+        service.onShouldRestart = { restarts += 1 }
+        service.startObserving()
+        service.setRecordingActive(true)
+
+        // Seconds since the previous error, and the delay before the restart after this one.
+        let errors: [(pause: TimeInterval, delay: TimeInterval)] = [
+            (0, 0.1), (1, 0.2), (1, 0.4), (1, 0.4),
+            (60, 0.4), // the retry came 0.4 s after the error, so the camera ran for less than a minute
+            (61, 0.1), (1, 0.2)
+        ]
+        for (index, error) in errors.enumerated() {
+            clock.now += error.pause
+            postRuntimeError(session, center: center)
+            await flushNotifications()
+            XCTAssertEqual(clock.pending.map(\.delay), [error.delay], "error \(index)")
+            XCTAssertNotNil(service.interruptionReason)
+
+            clock.runPending()
+            XCTAssertEqual(clock.pending.map(\.delay), [0.5], "the usual delay once nothing interrupts any more")
+            XCTAssertEqual(restarts, index)
+            clock.runPending()
+            XCTAssertEqual(restarts, index + 1)
+        }
+        service.stopObserving()
+    }
+
+    func testANewRuntimeErrorReplacesTheScheduledRetry() async {
+        let center = NotificationCenter()
+        let session = AVCaptureSession()
+        let clock = ManualClock()
+        let service = AutoRestartService(
+            session: session, notificationCenter: center, runtimeBackoff: RetryBackoff(base: 0.1, cap: 0.4),
+            now: { clock.now }, schedule: { clock.pending.append(($0, $1)) }, applicationIsActive: { true }
         )
         service.startObserving()
         service.setRecordingActive(true)
-        let error = NSError(domain: AVFoundationErrorDomain, code: AVError.mediaServicesWereReset.rawValue)
-        for minimumDelay in [0.1, 0.2, 0.4, 0.4] {
-            let restarted = expectation(description: "restarted after \(minimumDelay) s")
-            service.onShouldRestart = { restarted.fulfill() }
-            let start = Date()
-            center.post(
-                name: .AVCaptureSessionRuntimeError, object: session, userInfo: [AVCaptureSessionErrorKey: error]
-            )
-            await fulfillment(of: [restarted], timeout: 5)
-            XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), minimumDelay)
-        }
+        postRuntimeError(session, center: center)
+        postRuntimeError(session, center: center)
+        await flushNotifications()
+        XCTAssertEqual(clock.pending.map(\.delay), [0.1, 0.2])
+
+        clock.pending.removeFirst().work()
+        XCTAssertNotNil(service.interruptionReason, "the first retry is void")
+        clock.pending.removeFirst().work()
+        XCTAssertNil(service.interruptionReason)
         service.stopObserving()
+    }
+
+    /// Time passes only when a test says so.
+    private final class ManualClock {
+        var now = Date(timeIntervalSinceReferenceDate: 0)
+        var pending: [(delay: TimeInterval, work: () -> Void)] = []
+
+        /// Runs what was scheduled so far, but not what that schedules.
+        func runPending() {
+            let due = pending
+            pending = []
+            due.forEach { $0.work() }
+        }
+    }
+
+    private func postRuntimeError(_ session: AVCaptureSession, center: NotificationCenter) {
+        let error = NSError(domain: AVFoundationErrorDomain, code: AVError.mediaServicesWereReset.rawValue)
+        center.post(name: .AVCaptureSessionRuntimeError, object: session, userInfo: [AVCaptureSessionErrorKey: error])
     }
 
     private func interrupt(_ session: AVCaptureSession, center: NotificationCenter) {

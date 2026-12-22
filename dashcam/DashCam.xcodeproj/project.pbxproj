@@ -33,6 +33,7 @@
 		E10000000000000000000017 /* Logging.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000002 /* Logging.swift */; };
 		E10000000000000000000018 /* InterruptionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000000A /* InterruptionTests.swift */; };
 		E10000000000000000000019 /* MediaPipelineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000000B /* MediaPipelineTests.swift */; };
+		E10000000000000000000029 /* FootageProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000002B /* FootageProtectionTests.swift */; };
 		E1000000000000000000001E /* DashCamCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000012 /* DashCamCore */; };
 		E1000000000000000000001F /* LoopBufferManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43FBE32F67E9E700D15C2D /* LoopBufferManager.swift */; };
 /* End PBXBuildFile section */
@@ -61,6 +62,7 @@
 		A90000002 /* Logging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Logging.swift; sourceTree = "<group>"; };
 		E1000000000000000000000A /* InterruptionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InterruptionTests.swift; sourceTree = "<group>"; };
 		E1000000000000000000000B /* MediaPipelineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPipelineTests.swift; sourceTree = "<group>"; };
+		E1000000000000000000002B /* FootageProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FootageProtectionTests.swift; sourceTree = "<group>"; };
 		E10000000000000000000001 /* DashCamIOTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = DashCamIOTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -201,7 +203,7 @@
 		};
 		E10000000000000000000002 /* DashCamIOTests */ = {
             isa = PBXGroup;
-            children = (E1000000000000000000000A, E1000000000000000000000B);
+            children = (E1000000000000000000000A, E1000000000000000000000B, E1000000000000000000002B);
             path = DashCamIOTests;
             sourceTree = "<group>";
         };
@@ -324,6 +326,7 @@
                 E10000000000000000000017 /* Logging.swift in Sources */,
                 E10000000000000000000018 /* InterruptionTests.swift in Sources */,
                 E10000000000000000000019 /* MediaPipelineTests.swift in Sources */,
+                E10000000000000000000029 /* FootageProtectionTests.swift in Sources */,
                 E1000000000000000000001F /* LoopBufferManager.swift in Sources */,
             );
             runOnlyForDeploymentPostprocessing = 0;

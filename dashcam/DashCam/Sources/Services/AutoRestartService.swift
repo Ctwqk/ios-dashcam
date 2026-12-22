@@ -21,6 +21,8 @@ final class AutoRestartService: ObservableObject {
     private let session: AVCaptureSession
     private let notificationCenter: NotificationCenter
     private let applicationIsActive: () -> Bool
+    private let now: () -> Date
+    private let schedule: Scheduler
     private let recoveryDelay: TimeInterval
     /// Wait longer after each runtime error in a row, so a persistent fault does not restart the camera every second.
     private let runtimeBackoff: RetryBackoff
@@ -34,12 +36,18 @@ final class AutoRestartService: ObservableObject {
         notificationCenter: NotificationCenter = .default,
         recoveryDelay: TimeInterval = 0.5,
         runtimeBackoff: RetryBackoff = RetryBackoff(base: 1, cap: 60),
+        now: @escaping () -> Date = { Date() },
+        schedule: @escaping Scheduler = { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { work() }
+        },
         applicationIsActive: @escaping () -> Bool = { UIApplication.shared.applicationState == .active }
     ) {
         self.session = session
         self.notificationCenter = notificationCenter
         self.recoveryDelay = recoveryDelay
         self.runtimeBackoff = runtimeBackoff
+        self.now = now
+        self.schedule = schedule
         self.applicationIsActive = applicationIsActive
     }
 
@@ -79,7 +87,7 @@ final class AutoRestartService: ObservableObject {
                 self.begin(.runtime, message: "Runtime error: \(error.localizedDescription)")
                 self.runtimeGeneration += 1
                 let generation = self.runtimeGeneration
-                DispatchQueue.main.asyncAfter(deadline: .now() + self.nextRuntimeDelay()) { [weak self] in
+                self.schedule(self.nextRuntimeDelay()) { [weak self] in
                     guard let self, self.runtimeGeneration == generation else { return }
                     self.end(.runtime)
                 }
@@ -101,7 +109,8 @@ final class AutoRestartService: ObservableObject {
         if !active { cancelRecovery() }
     }
 
-    private func nextRuntimeDelay(now: Date = Date()) -> TimeInterval {
+    private func nextRuntimeDelay() -> TimeInterval {
+        let now = now()
         let previousDelay = runtimeBackoff.delay(afterFailures: runtimeFailures)
         if now.timeIntervalSince(lastRuntimeError) > previousDelay + Self.stableInterval {
             runtimeFailures = 0
@@ -136,7 +145,7 @@ final class AutoRestartService: ObservableObject {
         guard reasons.isEmpty, wasRecordingBeforeInterruption, applicationIsActive(), !isRecovering else { return }
         isRecovering = true
         let generation = recoveryGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + recoveryDelay) { [weak self] in
+        schedule(recoveryDelay) { [weak self] in
             guard let self, self.recoveryGeneration == generation else { return }
             self.isRecovering = false
             guard self.reasons.isEmpty, self.wasRecordingBeforeInterruption, self.applicationIsActive() else { return }

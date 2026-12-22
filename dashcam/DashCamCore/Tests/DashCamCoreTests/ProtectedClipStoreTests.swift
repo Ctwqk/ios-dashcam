@@ -28,7 +28,7 @@ final class ProtectedClipStoreTests: XCTestCase {
         XCTAssertTrue(result.unmoved.isEmpty)
         XCTAssertEqual(try names(in: loop), [])
         // A new store value reads everything back from disk, as after a relaunch.
-        let clip = try XCTUnwrap(store.clips().first)
+        let clip = try XCTUnwrap(try clips().first)
         XCTAssertEqual(clip, result.clip)
         XCTAssertEqual(clip.trigger, .collision)
         XCTAssertEqual(clip.startDate, referenceDate)
@@ -74,7 +74,7 @@ final class ProtectedClipStoreTests: XCTestCase {
 
         XCTAssertEqual(extended.id, clip.id)
         XCTAssertEqual(extended.files.map(\.lastPathComponent), files.map(\.lastPathComponent))
-        XCTAssertEqual(store.clips(), [extended])
+        XCTAssertEqual(try clips(), [extended])
     }
 
     func testAClipSurvivesAMissingOrBrokenManifest() throws {
@@ -83,11 +83,11 @@ final class ProtectedClipStoreTests: XCTestCase {
         let manifest = clip.directory.appendingPathComponent(ProtectedClipStore.manifestName)
 
         try Data("{".utf8).write(to: manifest)
-        XCTAssertEqual(store.clips().first?.trigger, .collision)
+        XCTAssertEqual(try clips().first?.trigger, .collision)
         try FileManager.default.removeItem(at: manifest)
         store.prepare()
 
-        let loaded = try XCTUnwrap(store.clips().first)
+        let loaded = try XCTUnwrap(try clips().first)
         XCTAssertEqual(loaded.id, clip.id)
         XCTAssertEqual(loaded.trigger, .collision)
         XCTAssertEqual(loaded.files.map(\.lastPathComponent), files.map(\.lastPathComponent))
@@ -101,12 +101,12 @@ final class ProtectedClipStoreTests: XCTestCase {
         try write("b", to: loop.appendingPathComponent("seg_20260319_132455_AB12CD35.mov"), modified: 60)
         try write("x", to: loop.appendingPathComponent("notes.txt"), modified: 90)
 
-        let clip = try XCTUnwrap(store.recoverSegments(from: loop))
+        let clip = try XCTUnwrap(try store.recoverSegments(from: loop).first?.clip)
         XCTAssertEqual(clip.trigger, .recovered)
         XCTAssertEqual(try clip.files.map { try String(contentsOf: $0, encoding: .utf8) }, ["a", "b"])
         XCTAssertEqual(try names(in: loop), ["notes.txt"])
-        XCTAssertEqual(store.clips(), [clip])
-        XCTAssertNil(store.recoverSegments(from: loop), "nothing left to recover")
+        XCTAssertEqual(try clips(), [clip])
+        XCTAssertTrue(try store.recoverSegments(from: loop).isEmpty, "nothing left to recover")
     }
 
     func testLaunchNeverDeletesFootage() throws {
@@ -118,11 +118,11 @@ final class ProtectedClipStoreTests: XCTestCase {
 
         for _ in 0..<3 {
             store.prepare()
-            store.adoptLooseFiles()
-            store.recoverSegments(from: loop)
+            try store.adoptLooseFiles()
+            try store.recoverSegments(from: loop)
         }
 
-        let clips = store.clips()
+        let clips = try clips()
         XCTAssertEqual(clips.count, 2)
         XCTAssertTrue(clips.contains(clip))
         let adopted = try XCTUnwrap(clips.first { $0.trigger == .recovered })
@@ -136,11 +136,11 @@ final class ProtectedClipStoreTests: XCTestCase {
         let clip = try XCTUnwrap(store.protect(try writeSegments(3), metadata: metadata(.manual)).clip)
 
         try store.remove([clip.files[0], clip.files[2]], from: clip)
-        let rest = try XCTUnwrap(store.clips().first)
+        let rest = try XCTUnwrap(try clips().first)
         XCTAssertEqual(rest.files, [clip.files[1]])
 
         try store.remove(rest.files, from: rest)
-        XCTAssertTrue(store.clips().isEmpty)
+        XCTAssertTrue(try clips().isEmpty)
         XCTAssertEqual(try names(in: store.directory), [])
     }
 
@@ -150,10 +150,67 @@ final class ProtectedClipStoreTests: XCTestCase {
         let second = try XCTUnwrap(store.protect([files[1]], metadata: metadata(.collision)).clip)
         try store.discard(first)
         try store.discard(first)
-        XCTAssertEqual(store.clips(), [second])
+        XCTAssertEqual(try clips(), [second])
+    }
+
+    // MARK: - Directories that cannot be read
+
+    func testExportedFilesAreRemovedButNothingElseWhenTheClipCannotBeListed() throws {
+        let clip = try XCTUnwrap(store.protect(try writeSegments(3), metadata: metadata(.manual)).clip)
+        let failing = store(failingToList: { $0.lastPathComponent == clip.id })
+
+        // Only one was exported. What else is in the directory cannot be told, so it has to stay.
+        XCTAssertThrowsError(try failing.remove([clip.files[0]], from: clip))
+        XCTAssertEqual(try clips().first?.files, Array(clip.files[1...]))
+
+        // A directory that looked empty by mistake must survive, too.
+        let blind = ProtectedClipStore(directory: store.directory, fileSystem: ClipFileSystem(
+            contents: { _ in [] }, move: ClipFileSystem.live.move
+        ))
+        try blind.remove([clip.files[1]], from: clip)
+        XCTAssertEqual(try clips().first?.files, [clip.files[2]])
+    }
+
+    func testAClipThatCannotBeListedIsReportedAndNotTouched() throws {
+        let files = try writeSegments(2)
+        let first = try XCTUnwrap(store.protect([files[0]], metadata: metadata(.manual)).clip)
+        let second = try XCTUnwrap(store.protect([files[1]], metadata: metadata(.collision)).clip)
+        let failing = store(failingToList: { $0.lastPathComponent == first.id })
+
+        failing.prepare()
+        XCTAssertEqual(try failing.list(), .init(clips: [second], unreadable: [first.id]))
+        XCTAssertEqual(Set(try clips().map(\.id)), [first.id, second.id])
+    }
+
+    func testAnUnreadableStoreOrLoopIsAnErrorAndNotEmpty() throws {
+        let files = try writeSegments(2)
+        XCTAssertThrowsError(try store(failingToList: { _ in true }).list())
+        let loopName = loop.lastPathComponent
+        let failing = store(failingToList: { $0.lastPathComponent == loopName })
+        XCTAssertThrowsError(try failing.recoverSegments(from: loop))
+        XCTAssertEqual(try names(in: loop), files.map(\.lastPathComponent).sorted())
+    }
+
+    func testAClipThatCannotBeReadBackAfterMovingIsStillReportedWithItsFiles() throws {
+        let files = try writeSegments(2)
+        let result = store(failingToList: { _ in true }).protect(files, metadata: metadata(.collision))
+        XCTAssertTrue(result.unmoved.isEmpty)
+        XCTAssertEqual(try clips().first, result.clip)
     }
 
     // MARK: - Helpers
+
+    private func clips() throws -> [ProtectedClip] { try store.list().clips }
+
+    private func store(failingToList fails: @escaping @Sendable (URL) -> Bool) -> ProtectedClipStore {
+        ProtectedClipStore(directory: store.directory, fileSystem: ClipFileSystem(
+            contents: { url in
+                if fails(url) { throw CocoaError(.fileReadUnknown) }
+                return try ClipFileSystem.live.contents(url)
+            },
+            move: ClipFileSystem.live.move
+        ))
+    }
 
     private func metadata(_ trigger: ClipMetadata.Trigger) -> ClipMetadata {
         ClipMetadata(trigger: trigger, startDate: referenceDate, segmentCount: 1, duration: 60)

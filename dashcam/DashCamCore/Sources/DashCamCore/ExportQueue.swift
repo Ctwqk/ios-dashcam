@@ -51,7 +51,10 @@ public struct ExportQueue: Equatable, Sendable {
 
     /// The user wants the recovered footage in Photos.
     public mutating func approveRecovered() {
-        approved.formUnion(recovered.map(\.id))
+        for clip in recovered {
+            approved.insert(clip.id)
+            attempts[clip.id] = nil
+        }
     }
 
     // MARK: - State for the UI
@@ -114,6 +117,9 @@ public struct ExportQueue: Equatable, Sendable {
             message: message
         )
     }
+
+    /// Forgets the failures of a clip because their cause is gone.
+    public mutating func reset(_ id: String) { attempts[id] = nil }
 
     /// Offers every failed clip again right away (the app came to the foreground, or the user tapped Retry).
     /// Unreadable ones stay as they are.

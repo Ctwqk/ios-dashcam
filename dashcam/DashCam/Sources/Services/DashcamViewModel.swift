@@ -49,16 +49,22 @@ final class DashcamViewModel: ObservableObject {
 
     // Collision handling
     private var isHandlingCollision = false
-    /// The clip the current collision is saved to; kept from being exported until the impact segment is in it.
-    private var collisionClip: ProtectedClip?
     private var collisionGeneration = 0
     /// Give up waiting for the post-impact segment after this long, so one stuck
     /// collision cannot disable collision handling for the rest of the drive.
     private static let collisionSegmentTimeout: TimeInterval = 120
 
-    /// Sensors keep running during a short pause (a phone call), but must not drain the battery all night.
-    private static let pausedSensorTimeout: TimeInterval = 10 * 60
-    private var pauseGeneration = 0
+    private lazy var pausedSensors = PausedSensors(
+        // Wall clock: the time the device sleeps counts too.
+        schedule: { delay, work in
+            DispatchQueue.main.asyncAfter(wallDeadline: .now() + delay) { work() }
+        },
+        stopSensors: { [weak self] in
+            self?.collisionDetector.stopMonitoring()
+            self?.storageManager.stopMonitoring()
+            self?.locationManager.stopTracking()
+        }
+    )
 
     // MARK: - Init
 
@@ -100,6 +106,8 @@ final class DashcamViewModel: ObservableObject {
                 let message = self.cameraManager.error?.message
                     ?? NSLocalizedString("camera.error.unavailable", comment: "")
                 self.recordingState = .error(message)
+                // After a pause they are still running.
+                self.pausedSensors.recordingEnded()
                 return
             }
 
@@ -108,7 +116,7 @@ final class DashcamViewModel: ObservableObject {
                 self.recordingState = .paused
                 self.autoRestart.startObserving()
                 self.autoRestart.setRecordingActive(true)
-                self.stopSensorsIfPauseLasts()
+                self.pausedSensors.paused()
                 return
             }
 
@@ -118,6 +126,7 @@ final class DashcamViewModel: ObservableObject {
             self.autoRestart.startObserving()
             self.autoRestart.setRecordingActive(true)
             self.locationManager.startTracking()
+            self.pausedSensors.recordingStarted()
 
             self.recordingState = .recording
             if self.recordingStartTime == nil {
@@ -137,16 +146,20 @@ final class DashcamViewModel: ObservableObject {
         }
     }
 
-    /// Manual save: stop recording and move the whole buffer into protected storage, which cannot be lost any more;
-    /// then merge it into one video and save that to Photos.
+    /// Manual save: move the whole buffer into protected storage, where it cannot be lost any more, stop recording and
+    /// add the last segment; then merge it into one video and save that to Photos.
     func saveAndStopRecording() {
+        guard !isStopping else { return }
+        let location = locationManager.lastLocation
+        // Before stopping: the last segment would push the oldest one out of a full loop. If a collision is being
+        // handled, everything is going into its clip already.
+        loopBuffer.beginClip(.manual, location: location, in: fileProtection)
         stopSession { [weak self] in
             guard let self else { return }
-            self.loopBuffer.protectSegments(
-                trigger: .manual, location: self.locationManager.lastLocation, in: self.fileProtection
-            )
-            if !self.loopBuffer.segments.isEmpty {
-                self.showStatus(NSLocalizedString("status.saveFailed", comment: ""))
+            // Unless it is open still: the collision's clip has ended by now, but something may have come after it.
+            self.loopBuffer.beginClip(.manual, location: location, in: self.fileProtection)
+            if let clip = self.loopBuffer.endClip(.manual), self.fileProtection.isIncomplete(clip) {
+                self.showStatus(NSLocalizedString("error.segmentsNotProtected", comment: ""))
             } else if self.fileProtection.status.waitingClips > 0 {
                 self.showStatus(NSLocalizedString("status.merging", comment: ""))
             } else {
@@ -215,11 +228,9 @@ final class DashcamViewModel: ObservableObject {
     }
 
     private func tearDownSession() {
-        collisionDetector.stopMonitoring()
-        storageManager.stopMonitoring()
+        pausedSensors.recordingEnded()
         autoRestart.setRecordingActive(false)
         autoRestart.stopObserving()
-        locationManager.stopTracking()
 
         recordingState = .idle
         stopElapsedTimer()
@@ -238,20 +249,7 @@ final class DashcamViewModel: ObservableObject {
             self?.finishOpenCollision()
             task.end()
         }
-        stopSensorsIfPauseLasts()
-    }
-
-    /// `startRecording()` starts them again.
-    private func stopSensorsIfPauseLasts() {
-        pauseGeneration += 1
-        let generation = pauseGeneration
-        // Wall clock: the time the device sleeps counts too.
-        DispatchQueue.main.asyncAfter(wallDeadline: .now() + Self.pausedSensorTimeout) { [weak self] in
-            guard let self, self.pauseGeneration == generation, self.recordingState == .paused else { return }
-            self.collisionDetector.stopMonitoring()
-            self.storageManager.stopMonitoring()
-            self.locationManager.stopTracking()
-        }
+        pausedSensors.paused()
     }
 
     private func setupBindings() {
@@ -354,7 +352,7 @@ final class DashcamViewModel: ObservableObject {
         collisionDetected = true
         collisionGeneration += 1
         let generation = collisionGeneration
-        protectCollisionFootage()
+        loopBuffer.beginClip(.collision, location: locationManager.lastLocation, in: fileProtection)
 
         // Delay 0.5s so the video includes a brief moment after impact
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -378,27 +376,17 @@ final class DashcamViewModel: ObservableObject {
         }
     }
 
-    /// Moves all finished segments into the clip of the current collision.
-    private func protectCollisionFootage() {
-        guard let clip = loopBuffer.protectSegments(
-            trigger: .collision, location: locationManager.lastLocation, addingTo: collisionClip, in: fileProtection
-        ) else { return }
-        fileProtection.hold(clip)
-        collisionClip = clip
-    }
-
-    /// Adds the impact segment to the clip and starts saving it. From here on the next collision can be handled.
+    /// The impact segment is in the clip: starts saving it. From here on the next collision can be handled.
     private func finishCollision() {
-        protectCollisionFootage()
-        if let clip = collisionClip {
-            fileProtection.release(clip)
-            showStatus(NSLocalizedString("status.collisionSaving", comment: ""))
-        } else if loopBuffer.segments.isEmpty {
-            showStatus(NSLocalizedString("status.collisionNoSegments", comment: ""))
+        // Does nothing, unless the clip ended at the timeout and the impact segment came later.
+        loopBuffer.beginClip(.collision, location: locationManager.lastLocation, in: fileProtection)
+        if let clip = loopBuffer.endClip(.collision) {
+            showStatus(NSLocalizedString(
+                fileProtection.isIncomplete(clip) ? "error.segmentsNotProtected" : "status.collisionSaving", comment: ""
+            ))
         } else {
-            showStatus(NSLocalizedString("status.collisionSaveFailed", comment: ""))
+            showStatus(NSLocalizedString("status.collisionNoSegments", comment: ""))
         }
-        collisionClip = nil
         isHandlingCollision = false
         fileProtection.exportPending()
     }
