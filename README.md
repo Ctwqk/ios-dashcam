@@ -31,12 +31,13 @@ simulator has no camera, so the live preview is replaced by the app's "camera un
 - **Recovery**: segments left behind by an earlier session (crash, flat battery, app closed) are never deleted at launch.
   They are moved to `protected/`, and the HUD offers to save or delete them. Those that belong to a collision or manual
   save join it. While a clip cannot be read, or has lost its manifest and waits for a decision, the other segments stay
-  where they are, because they might be its.
+  where they are, because they might be its. Segments you have deleted are never offered again, even if the file could not
+  be deleted at the time.
 - **Incomplete clips**: if a segment of a save is gone, or its writer failed or got stuck, the rest stays protected. It
   is not saved as if it were everything: the HUD says that segments are missing, and offers to save the rest anyway or
   to delete it. A segment that comes late still joins its clip, which is then saved by itself, or is deleted if the clip
   was. After a relaunch no writer can finish its segment any more: what there is of it joins the clip, which stays
-  incomplete. If nothing of a clip is there, it can only be deleted.
+  incomplete. If nothing of a clip is there, because its only segment is gone, it is still listed, but can only be deleted.
 - **Manual save**: tapping stop offers *Save to Photos*, *Discard*, or *Continue Recording*.
 - **HUD**: recording state and elapsed time, GPS speed (CoreLocation), segments in the buffer, free disk space,
   live g-force, collision and low-storage banners.
@@ -113,13 +114,19 @@ complete), pending (not moved yet), missing for good, or saved already. Whether 
 up to its writer: a file that cannot be found is missing. The manifest is written before the first file is moved, and
 nothing is moved if that fails. When the save has ended it is *sealed*: the list is final. Only a sealed clip with
 nothing awaited, pending or missing is saved without asking. If the app is killed before that, or the manifest is lost,
-the clip is found, but the user decides about it. A writer gets 120 seconds to finish a segment; after that the clip
-ends without it, and the next collision can be handled.
+the clip is found, but the user decides about it, even if only a damaged manifest is left of it. A writer gets 120
+seconds to finish a segment; after that the clip ends without it, and the next collision can be handled.
 
-**File names tell the order.** `seg_20260319_142355123Z_AB12CD34.mov` starts with the time in UTC, to the millisecond, so
-the order is known even without a manifest, across time zones, and if a slow writer finishes last. Names of earlier versions
-are in local time. If they and the modification times do not agree, nobody knows the order, and the segments are saved to
-Photos one by one instead of being merged.
+**File names tell the order.** `seg_20260319_142355123Z_AB12CD34.mov` starts with the time in UTC, to the millisecond,
+so the order is known even without a manifest, across time zones, and if a slow writer finishes last. Names of earlier
+versions are in local time, which jumps at time zone borders and when daylight saving time ends, so without a manifest
+they never tell: those segments are saved to Photos one by one instead of being merged. So are segments whose name is
+later than the last change of the file, because then the clock was set back.
+
+**What the user deletes stays deleted.** A writer may still be busy with a segment of a deleted clip, and a file may
+refuse to be deleted. Such segments are on a list, `deleted-segments.json` next to `segments/`, until their files are
+gone. When the writer is done, the file is deleted at once; the next launch deletes what is left on the list before it
+looks for footage.
 
 ## Permissions
 
@@ -151,8 +158,8 @@ contains the original author's team ID). The camera, motion sensors and GPS only
 
 ## Tests
 
-The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 156 XCTest cases).
-Another 35 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
+The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 171 XCTest cases).
+Another 38 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
 
 ```bash
 make test-core        # swift test on the macOS host (also works on Linux: cd dashcam/DashCamCore && swift test)
@@ -166,10 +173,10 @@ What the tests cover: loop-buffer eviction order and limits; collision threshold
 at 50 Hz, and the debounce window; storage quota maths (how many segments to drop for a given shortfall); protecting,
 recovering and removing clips on disk, also when files cannot be moved, manifests cannot be written or are lost,
 directories cannot be read (also only for a moment), or the app is killed in between; segments that are missing, late or
-unfinished, and whose they are; recording order without a manifest; when sensors stop during a pause; export order,
-retry delays and what waits for the user; file-name format, round-trip parsing and rejection of foreign files;
-configuration persistence and range validation; encoder bit-rate based size estimates; thermal frame-rate throttling;
-clip metadata; out-of-order and stuck writers, and stop barriers.
+unfinished, and whose they are; deleted segments whose files stay or come back; recording order without a manifest; when
+sensors stop during a pause; export order, retry delays and what waits for the user; file-name format, round-trip
+parsing and rejection of foreign files; configuration persistence and range validation; encoder bit-rate based size
+estimates; thermal frame-rate throttling; clip metadata; out-of-order and stuck writers, and stop barriers.
 The simulator adapter tests verify playable H.264 output, a two-segment passthrough merge, rejection of corrupt input,
 an unfinished segment that is still playable, protecting out of the loop (full, shrinking), clips whose impact segment
 cannot be moved, failed, or comes after the timeout or after its clip was deleted, segments that are empty and ones that
@@ -222,6 +229,8 @@ docs/              screenshots captured by CI
 - A segment whose writer *fails* while the app keeps running (for example on a full disk) is lost. A clip saved while the
   gap is in the loop is reported as incomplete.
 - On a disk so full that not even `clip.json` can be written, a save waits (and the HUD says so) until there is space.
+- If neither a deleted segment's file can be deleted nor the list of deleted segments be written, the next launch offers that
+  segment again.
 - Footage of earlier sessions that is neither saved nor deleted accumulates and takes space.
 - Saving a clip is not continued while the app is suspended in the background; it is retried in the foreground.
 - No in-app clip browser; clips live in Photos. `Segment.isProtected` is a leftover and unused.
@@ -244,7 +253,7 @@ Verified in CI on a `macos-latest` runner (Xcode 26.6, iOS 26.5 SDK), before pro
 - SwiftLint reports no violations;
 - the app installs and launches in the simulator and renders the HUD and the Settings sheet (screenshots above).
 
-Protect-first saving, recovery and the retries have only been run on Linux so far: the 156 core tests, and the app layer
+Protect-first saving, recovery and the retries have only been run on Linux so far: the 171 core tests, and the app layer
 (without the views) compiled against stand-ins for Apple's frameworks, also with writers that fail or get stuck. They
 still need a CI run, and a real crash on a real iPhone.
 

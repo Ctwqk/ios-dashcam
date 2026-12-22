@@ -29,9 +29,10 @@ enum SegmentEvent {
 /// deletes the ones that fall off the loop, and moves them into protected storage on a save.
 ///
 /// All eviction decisions are made by `LoopBuffer` / `StoragePolicy` in DashCamCore.
-/// Every method must be called on the main thread; file deletion happens on a
-/// background queue. Segments of an earlier session are not touched here: they are recovered by
-/// `FileProtectionManager` before recording starts.
+/// Every method must be called on the main thread. Files that fall off the loop are deleted on a background queue; what the
+/// user has deleted is gone at once, or else on a list on disk (`SegmentTombstones`), so that it does not come back at the
+/// next launch. Segments of an earlier session are not touched here: they are recovered by `FileProtectionManager` before
+/// recording starts.
 final class LoopBufferManager: ObservableObject {
     static var segmentsDirectory: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -45,7 +46,8 @@ final class LoopBufferManager: ObservableObject {
     private var configuredMaxSegments: Int
     private let directory: URL
     private let storagePolicy: StoragePolicy
-    private let fileManager = FileManager.default
+    private let fileSystem: ClipFileSystem
+    private let tombstones: SegmentTombstones
 
     /// Segments that are being recorded or finished.
     private var unfinished: [Segment] = []
@@ -81,14 +83,17 @@ final class LoopBufferManager: ObservableObject {
     init(
         config: DashcamConfig,
         directory: URL = LoopBufferManager.segmentsDirectory,
-        storagePolicy: StoragePolicy = StoragePolicy()
+        storagePolicy: StoragePolicy = StoragePolicy(),
+        fileSystem: ClipFileSystem = .live
     ) {
         self.buffer = LoopBuffer(maxSegments: config.maxSegments)
         self.configuredMaxSegments = config.maxSegments
         self.directory = directory
         self.storagePolicy = storagePolicy
+        self.fileSystem = fileSystem
+        self.tombstones = SegmentTombstones(loopDirectory: directory, fileSystem: fileSystem)
 
-        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
     // MARK: - Loop
@@ -113,11 +118,11 @@ final class LoopBufferManager: ObservableObject {
         }
     }
 
-    /// Whatever the writer has to say about a segment the user has deleted, its file goes, and nothing is missing.
+    /// Whatever the writer has to say about a segment the user has deleted, its file goes right now, and nothing is missing.
     private func close(_ segment: Segment, with report: (Segment) -> Void) {
         unfinished.removeAll { $0.id == segment.id }
         if isUnwanted(segment) {
-            delete([segment])
+            deleteNow([segment])
         } else {
             report(segment)
         }
@@ -177,9 +182,15 @@ final class LoopBufferManager: ObservableObject {
     /// Delete all buffer segment files and clear the list. Segments that are not finished yet are deleted when they are,
     /// unless a clip is waiting for them.
     func discardAllSegments() {
-        delete(buffer.removeAll())
+        deleteNow(buffer.removeAll())
         lost.removeAll()
-        unwanted.formUnion(unfinished.map(\.filename).filter { claims[$0] == nil })
+        let unfinishedNames = unfinished.map(\.filename).filter { claims[$0] == nil }
+        unwanted.formUnion(unfinishedNames)
+        do {
+            try tombstones.add(unfinishedNames)
+        } catch {
+            Log.storage.error("could not note which segments are deleted: \(error.localizedDescription)")
+        }
         publish()
     }
 
@@ -261,13 +272,23 @@ final class LoopBufferManager: ObservableObject {
         delete(evicted)
     }
 
+    /// If the app is closed before that, they are footage of an earlier session, and offered to the user.
     private func delete(_ segments: [Segment]) {
         guard !segments.isEmpty else { return }
         let urls = segments.map(url(for:))
-        ioQueue.async { [fileManager] in
+        ioQueue.async { [fileSystem] in
             for url in urls {
-                try? fileManager.removeItem(at: url)
+                try? fileSystem.remove(url)
             }
+        }
+    }
+
+    /// For what the user has deleted. A file that cannot be deleted now is deleted at the next launch, and never recovered.
+    private func deleteNow(_ segments: [Segment]) {
+        do {
+            try tombstones.delete(segments.map(\.filename))
+        } catch {
+            Log.storage.error("could not delete a segment: \(error.localizedDescription)")
         }
     }
 }

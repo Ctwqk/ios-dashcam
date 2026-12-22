@@ -311,10 +311,76 @@ final class IncompleteFootageTests: FootageTestCase {
         let id = try XCTUnwrap(footage.protect(
             [.awaited(recording("seg_a.mov"))], metadata: metadata(), location: nil, isOpen: true, now: time(0)
         ))
-        footage.add([.lost("seg_a.mov")], to: id, now: time(0))
+        footage.add([.empty("seg_a.mov")], to: id, now: time(0))
         footage.release(id, now: time(0))
         XCTAssertNil(footage.condition(of: id))
-        XCTAssertFalse(footage.add([.lost("seg_a.mov")], to: id, now: time(0)))
+        XCTAssertFalse(footage.add([.empty("seg_a.mov")], to: id, now: time(0)))
+        XCTAssertEqual(try contents(of: protected), [])
+    }
+
+    /// The only segment was recorded, but its file is gone when the writer reports it; or the writer failed.
+    func testAClipWhoseOnlySegmentIsLostIsKept() throws {
+        let name = "seg_a.mov"
+        for (part, comesAfterRelease) in [
+            (ClipPart.file(recording(name)), false), (.file(recording(name)), true), (.lost(name), false), (.lost(name), true)
+        ] {
+            var footage = makeFootage()
+            let id = try XCTUnwrap(footage.protect(
+                [.awaited(recording(name))], metadata: metadata(), location: nil, isOpen: true, now: time(0)
+            ))
+            if comesAfterRelease { footage.release(id, now: time(0)) }
+            footage.add([part], to: id, now: time(0))
+            if !comesAfterRelease { footage.release(id, now: time(0)) }
+
+            for _ in 1...3 {
+                XCTAssertEqual(footage.condition(of: id), .incomplete)
+                XCTAssertEqual(footage.incompleteClips, 1)
+                XCTAssertEqual(footage.savableIncompleteClips, 0)
+                XCTAssertEqual(footage.waitingClips, 0)
+                XCTAssertEqual(try reloaded(id).missingFiles, [name])
+                footage.approveIncomplete()
+                XCTAssertNil(footage.next(now: .distantFuture), "there is nothing to save")
+                footage = makeFootage()
+                try footage.recoverSegments(from: loop, now: time(0))
+            }
+            try footage.discardIncomplete(now: time(0))
+            XCTAssertNil(footage.condition(of: id))
+            XCTAssertEqual(try contents(of: protected), [])
+        }
+    }
+
+    func testASegmentThatGoesMissingAfterTheRestWasSavedIsStillReported() throws {
+        for isExporting in [true, false] {
+            var footage = makeFootage()
+            let files = try writeSegments(2)
+            let id = try XCTUnwrap(footage.protect(
+                [.file(files[0]), .awaited(files[1])], metadata: metadata(), location: nil, now: time(0)
+            ))
+            footage.approveIncomplete()
+            let clip = try XCTUnwrap(footage.next(now: time(0)))
+            try FileManager.default.removeItem(at: files[1])
+            if isExporting { footage.add([.file(files[1])], to: id, now: time(0)) }
+            try footage.saved(clip.files, of: clip, unreadable: nil, now: time(0))
+            if !isExporting { footage.add([.file(files[1])], to: id, now: time(0)) }
+            for _ in 1...2 {
+                XCTAssertEqual(footage.incompleteClips, 1)
+                XCTAssertEqual(try reloaded(id).missingFiles, names([files[1]]))
+                footage = makeFootage()
+            }
+            try footage.discardIncomplete(now: time(0))
+        }
+    }
+
+    func testAClipIsDoneWhenAllThatIsLeftOfItIsSaved() throws {
+        var footage = makeFootage()
+        let files = try writeSegments(1)
+        let id = try XCTUnwrap(footage.protect(
+            [.file(files[0]), .lost("seg_gone.mov")], metadata: metadata(), location: nil, now: time(0)
+        ))
+        footage.approveIncomplete()
+        let clip = try XCTUnwrap(footage.next(now: time(0)))
+        try footage.saved(clip.files, of: clip, unreadable: nil, now: time(0))
+        XCTAssertNil(footage.condition(of: id), "the user knew what was missing")
         XCTAssertEqual(try contents(of: protected), [])
     }
 }

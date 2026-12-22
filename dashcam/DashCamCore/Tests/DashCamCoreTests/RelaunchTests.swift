@@ -101,6 +101,91 @@ final class RelaunchTests: FootageTestCase {
         XCTAssertEqual(footage.recoveredSegments, 0)
     }
 
+    /// The clip was read at launch, but cannot be when the loop's directory is looked at.
+    func testNothingIsSweptUpWhileAClipThatWasReadBeforeCannotBeRead() throws {
+        let faults = faults
+        let kinds: [(Set<String>) -> Void] = [{ faults.unlistable = $0 }, { faults.unidentifiable = $0 }]
+        for makeUnreadable in kinds {
+            for isWaitingForOne in [false, true] {
+                let files = try writeSegments(3)
+                if isWaitingForOne { faults.unmovable = [files[1].lastPathComponent] }
+                var footage = makeFootage()
+                let id = try XCTUnwrap(protect(Array(files[..<2]), in: &footage))
+                faults.unmovable = []
+
+                footage = makeFootage()
+                XCTAssertFalse(footage.isInaccessible)
+                XCTAssertNotNil(footage.condition(of: id))
+                let before = try contents(of: loop)
+                makeUnreadable([id])
+                XCTAssertEqual(try footage.recoverSegments(from: loop, now: time(0)), 0)
+                XCTAssertTrue(footage.isInaccessible)
+                XCTAssertEqual(footage.recoveredSegments, 0)
+                XCTAssertNotNil(footage.condition(of: id), "it is not gone")
+                XCTAssertEqual(footage.nextRetry, time(30))
+                footage.retryNow(now: time(10))
+                XCTAssertEqual(footage.recoveredSegments, 0)
+                XCTAssertEqual(try contents(of: loop), before)
+
+                makeUnreadable([])
+                footage.retryNow(now: time(20))
+                XCTAssertFalse(footage.isInaccessible)
+                XCTAssertEqual(footage.recoveredSegments, 1)
+                XCTAssertEqual(names(try reloaded(id).files), names(Array(files[..<2])))
+                XCTAssertEqual(try contents(of: loop), [])
+                try footage.discardRecovered(now: time(20))
+                let clip = try XCTUnwrap(footage.next(now: time(20)))
+                XCTAssertEqual(clip.id, id)
+                try footage.saved(clip.files, of: clip, unreadable: nil, now: time(20))
+                XCTAssertEqual(try contents(of: protected), [])
+            }
+        }
+    }
+
+    /// The app was killed before the first segment was moved, and then the manifest was damaged.
+    func testADamagedManifestAloneKeepsSegmentsFromBeingSweptUp() throws {
+        for trigger in [ClipMetadata.Trigger.collision, .manual, .recovered] {
+            let files = try writeSegments(2)
+            faults.unmovable = Set(names(files))
+            var footage = makeFootage()
+            let metadata = ClipMetadata(trigger: trigger, startDate: referenceDate, segmentCount: 2, duration: 120)
+            let id = try XCTUnwrap(footage.protect(files.map(ClipPart.file), metadata: metadata, location: nil, now: time(0)))
+            XCTAssertEqual(try contents(of: protected.appendingPathComponent(id)), [ProtectedClipStore.manifestName])
+            try Data("{".utf8).write(to: manifest(of: id))
+            faults.unmovable = []
+
+            for launch in 1...3 {
+                footage = makeFootage()
+                XCTAssertEqual(try footage.recoverSegments(from: loop, now: time(0)), 0, "launch \(launch)")
+                footage.retryNow(now: time(0))
+                XCTAssertEqual(footage.recoveredSegments, 0)
+                XCTAssertEqual(footage.condition(of: id), .incomplete)
+                XCTAssertEqual(footage.incompleteClips, 1, "the user has to see it to decide about it")
+                XCTAssertEqual(footage.savableIncompleteClips, 0)
+                XCTAssertEqual(try contents(of: loop), names(files))
+                XCTAssertEqual(try Data(contentsOf: manifest(of: id)), Data("{".utf8))
+            }
+
+            try footage.discardIncomplete(now: time(0))
+            XCTAssertEqual(footage.incompleteClips, 0)
+            XCTAssertEqual(footage.recoveredSegments, 2)
+            XCTAssertEqual(try contents(of: loop), [])
+            try footage.discardRecovered(now: time(0))
+            XCTAssertEqual(try contents(of: protected), [])
+        }
+    }
+
+    func testAnEmptyClipDirectoryKeepsNothingBack() throws {
+        _ = try writeSegments(1)
+        try FileManager.default.createDirectory(
+            at: protected.appendingPathComponent(metadata().directoryName()), withIntermediateDirectories: true
+        )
+        var footage = makeFootage()
+        try footage.recoverSegments(from: loop, now: time(0))
+        XCTAssertEqual(footage.recoveredSegments, 1)
+        XCTAssertEqual(footage.incompleteClips, 0)
+    }
+
     func testADecisionAboutOneClipDoesNotSweepUpTheSegmentsOfAnother() throws {
         let files = try writeSegments(3)
         var footage = makeFootage()
@@ -172,96 +257,6 @@ final class RelaunchTests: FootageTestCase {
         }
     }
 
-    // MARK: - Order
-
-    func testTheOrderSurvivesALostManifestAndSlowWriters() throws {
-        for damage in ["{", nil] {
-            let files = try writeSegments(3)
-            try finishInReverse(files)
-            var footage = makeFootage()
-            let id = try XCTUnwrap(protect(files, in: &footage))
-            if let damage {
-                try Data(damage.utf8).write(to: manifest(of: id))
-            } else {
-                try FileManager.default.removeItem(at: manifest(of: id))
-            }
-
-            footage = makeFootage()
-            try footage.recoverSegments(from: loop, now: time(0))
-            footage.approveIncomplete()
-            let clip = try XCTUnwrap(footage.next(now: time(0)))
-            XCTAssertEqual(names(clip.files), names(files))
-            XCTAssertTrue(clip.hasKnownOrder)
-            try footage.discardFailed(now: time(0))
-            try FileManager.default.removeItem(at: clip.directory)
-        }
-    }
-
-    func testLeftoverSegmentsKeepTheirOrder() throws {
-        let files = try writeSegments(3)
-        try finishInReverse(files)
-        var footage = makeFootage()
-        try footage.recoverSegments(from: loop, now: time(0))
-        footage.approveRecovered()
-        let clip = try XCTUnwrap(footage.next(now: time(0)))
-        XCTAssertEqual(names(clip.files), names(files))
-        XCTAssertTrue(clip.hasKnownOrder)
-        XCTAssertEqual(clip.startDate, referenceDate)
-        XCTAssertEqual(clip.startDate(of: clip.files[2]), time(120))
-    }
-
-    func testAnUncertainOrderIsNotTakenForACertainOne() throws {
-        // Names in local time. Either the clock was set back between them, or the first writer was the slower one.
-        for (modified, isCertain) in [([0, 60], true), ([60, 0], false), ([0, 0], false)] {
-            let files = [recording("seg_20260319_142355_AB12CD34.mov"), recording("seg_20260319_142455_AB12CD35.mov")]
-            for (file, offset) in zip(files, modified) {
-                try Data().write(to: file)
-                try FileManager.default.setAttributes([.modificationDate: time(TimeInterval(offset))], ofItemAtPath: file.path)
-            }
-            var footage = makeFootage()
-            try footage.recoverSegments(from: loop, now: time(0))
-            for _ in 1...2 {
-                footage.approveRecovered()
-                let clip = try XCTUnwrap(footage.next(now: time(0)))
-                XCTAssertEqual(clip.files.count, 2)
-                XCTAssertEqual(clip.hasKnownOrder, isCertain, "\(modified)")
-                XCTAssertEqual(try reloaded(clip.id).hasKnownOrder, isCertain)
-                footage = makeFootage()
-                try footage.recoverSegments(from: loop, now: time(0))
-            }
-            try footage.discardRecovered(now: time(0))
-
-            // In a clip that lost its manifest it is the same.
-            for file in files { try Data().write(to: file) }
-            for (file, offset) in zip(files, modified) {
-                try FileManager.default.setAttributes([.modificationDate: time(TimeInterval(offset))], ofItemAtPath: file.path)
-            }
-            let id = try XCTUnwrap(protect(files, in: &footage))
-            XCTAssertTrue(try reloaded(id).hasKnownOrder, "the recorder knows it")
-            try FileManager.default.removeItem(at: manifest(of: id))
-            XCTAssertEqual(try reloaded(id).hasKnownOrder, isCertain, "\(modified)")
-            footage = makeFootage()
-            try footage.discardIncomplete(now: time(0))
-        }
-    }
-
-    func testFilesSavedOneByOneAreNotOfferedAgain() throws {
-        let files = try writeSegments(3)
-        var footage = makeFootage()
-        try footage.recoverSegments(from: loop, now: time(0))
-        footage.approveRecovered()
-        let clip = try XCTUnwrap(footage.next(now: time(0)))
-        try footage.saved(Array(clip.files[..<2]), of: clip, unreadable: nil, now: time(0))
-        footage.failed(clip, .retryable, message: "full", now: time(0))
-        XCTAssertEqual(footage.waitingReason, "full")
-        XCTAssertNil(footage.next(now: time(29)))
-        let rest = try XCTUnwrap(footage.next(now: time(30)))
-        XCTAssertEqual(names(rest.files), names([files[2]]))
-        try footage.saved(rest.files, of: rest, unreadable: nil, now: time(30))
-        XCTAssertEqual(footage.waitingClips, 0)
-        XCTAssertEqual(try contents(of: protected), [])
-    }
-
     // MARK: - Decisions while a writer is still busy
 
     func testDeletingAClipDeletesWhatIsBeingWrittenForIt() throws {
@@ -278,6 +273,28 @@ final class RelaunchTests: FootageTestCase {
         try footage.recoverSegments(from: loop, now: time(0))
         XCTAssertEqual(footage.recoveredSegments, 1, "the one that was never of the clip")
         XCTAssertEqual(footage.incompleteClips, 0)
+    }
+
+    func testWhatAWriterLeavesBehindAfterItsClipWasDeletedIsNotRecovered() throws {
+        let files = try writeSegments(2)
+        var footage = makeFootage()
+        footage.protect([.awaited(files[0])], metadata: metadata(), location: nil, now: time(0))
+        try footage.discardIncomplete(now: time(0))
+        // The writer goes on, and the app is closed before it can report anything.
+        try Data([1]).write(to: files[0])
+        faults.undeletable = Set(names([files[0]]))
+        for _ in 1...2 {
+            footage = makeFootage()
+            try footage.recoverSegments(from: loop, now: time(0))
+            XCTAssertEqual(footage.recoveredSegments, 1, "only the other one")
+            XCTAssertEqual(try contents(of: loop), names([files[0]]))
+        }
+        faults.undeletable = []
+        footage = makeFootage()
+        try footage.recoverSegments(from: loop, now: time(0))
+        XCTAssertEqual(footage.recoveredSegments, 1)
+        XCTAssertEqual(try contents(of: loop), [])
+        XCTAssertEqual(try contents(of: root), ["protected", "segments"], "the list is not needed any more")
     }
 
     func testSavingAClipOfWhichNothingIsHereDoesNotHideIt() throws {
@@ -302,21 +319,10 @@ final class RelaunchTests: FootageTestCase {
 
     // MARK: - Helpers
 
-    private func manifest(of id: String) -> URL {
-        protected.appendingPathComponent(id).appendingPathComponent(ProtectedClipStore.manifestName)
-    }
-
     private func editManifest(of id: String, _ change: (inout [String: Any]) -> Void) throws {
         let data = try Data(contentsOf: manifest(of: id))
         var fields = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         change(&fields)
         try JSONSerialization.data(withJSONObject: fields).write(to: manifest(of: id))
-    }
-
-    /// As if each writer had taken longer than the next one.
-    private func finishInReverse(_ files: [URL]) throws {
-        for (index, file) in files.enumerated() {
-            try FileManager.default.setAttributes([.modificationDate: time(-Double(index))], ofItemAtPath: file.path)
-        }
     }
 }

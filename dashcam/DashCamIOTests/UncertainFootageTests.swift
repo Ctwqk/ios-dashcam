@@ -27,11 +27,12 @@ final class UncertainFootageTests: XCTestCase {
             XCTAssertEqual(protection.status, FootageStatus())
             XCTAssertEqual(videoFiles(in: directories.root), [], "what the writer has written so far is deleted, too")
 
-            // The writer is done after all, and leaves a file.
+            // The writer is done after all, and leaves a file. It is gone as soon as the writer has been heard.
             try Data([1]).write(to: file)
             loop.handle(outcome(stuck))
+            XCTAssertEqual(videoFiles(in: directories.root), [])
             XCTAssertTrue(loop.segments.isEmpty)
-            await waitUntil { self.videoFiles(in: directories.root).isEmpty }
+            XCTAssertEqual(try tombstones(directories), [])
 
             // The next clip has nothing to do with it.
             let next = try addSegments(1, to: loop, in: directories)
@@ -39,6 +40,60 @@ final class UncertainFootageTests: XCTestCase {
             let clip = try XCTUnwrap(loop.endClip(.manual))
             XCTAssertEqual(protection.condition(of: clip), .complete)
             XCTAssertEqual(try protectedNames(directories), next)
+        }
+    }
+
+    /// The late segment of a deleted clip or loop cannot be deleted, or the app is closed before its writer is done.
+    @MainActor
+    func testDeletedFootageDoesNotComeBackAtTheNextLaunch() async throws {
+        for (isClip, isDelivered) in [(true, true), (true, false), (false, true), (false, false)] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let faults = Faults()
+            let fileSystem = ClipFileSystem(remove: { file in
+                if faults.undeletable.contains(file.lastPathComponent) { throw CocoaError(.fileWriteUnknown) }
+                try ClipFileSystem.live.remove(file)
+            })
+            func launch() -> FileProtectionManager {
+                FileProtectionManager(
+                    directory: directories.protected, exportDirectory: directories.exports, fileSystem: fileSystem,
+                    saveToPhotos: { _, _, _ in XCTFail("the user has deleted it") }
+                )
+            }
+            var protection = launch()
+            let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments, fileSystem: fileSystem)
+            let finished = try addSegments(1, to: loop, in: directories)
+            let stuck = Segment()
+            loop.handle(.started(stuck))
+            if isClip {
+                loop.beginClip(.collision, location: nil, in: protection)
+                XCTAssertNotNil(loop.endClip(.collision))
+                protection.discardIncomplete()
+                XCTAssertEqual(videoFiles(in: directories.root), [])
+                faults.undeletable = [stuck.filename]
+            } else {
+                faults.undeletable = [stuck.filename, finished[0]]
+                loop.discardAllSegments()
+            }
+            try Data([1]).write(to: directories.segments.appendingPathComponent(stuck.filename))
+            if isDelivered { loop.handle(.finished(stuck)) }
+            XCTAssertTrue(loop.segments.isEmpty)
+            let left = Set(isClip ? [stuck.filename] : [stuck.filename, finished[0]])
+            XCTAssertEqual(try tombstones(directories), left)
+
+            for _ in 1...2 {
+                protection = launch()
+                protection.recoverSegments(from: directories.segments)
+                XCTAssertEqual(protection.status, FootageStatus())
+                XCTAssertEqual(Set(videoFiles(in: directories.segments)), left, "it still cannot be deleted")
+                XCTAssertEqual(videoFiles(in: directories.protected), [])
+            }
+            faults.undeletable = []
+            protection = launch()
+            protection.recoverSegments(from: directories.segments)
+            XCTAssertEqual(protection.status, FootageStatus())
+            XCTAssertEqual(videoFiles(in: directories.root), [])
+            XCTAssertEqual(try tombstones(directories), [])
         }
     }
 
@@ -103,5 +158,44 @@ final class UncertainFootageTests: XCTestCase {
         XCTAssertEqual(protection.savedCount, 1)
         XCTAssertEqual(dates, files.compactMap { SegmentNaming.parseSegmentFilename($0)?.startTime }, "each has its own")
         XCTAssertEqual(videoFiles(in: directories.root), [])
+    }
+
+    /// Los Angeles, 2026-11-01: recorded at 01:59:30 PDT, and at 01:00:30 PST by a writer that was done sooner. Names and time
+    /// stamps agree on the wrong order.
+    @MainActor
+    func testSegmentsOfAnEarlierVersionAreNeverMergedWithoutAManifest() async throws {
+        let directories = try FootageDirectories()
+        defer { directories.remove() }
+        let files = [("seg_20261101_015930_AAAAAAAA.mov", 42.0), ("seg_20261101_010030_BBBBBBBB.mov", 37.0)]
+        for (name, finished) in files {
+            let file = directories.segments.appendingPathComponent(name)
+            try Data([1]).write(to: file)
+            let date = Date(timeIntervalSince1970: 1_793_523_600 + finished) // 09:00:00Z
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+        }
+        var saved: Set<String> = []
+        let protection = FileProtectionManager(
+            directory: directories.protected, exportDirectory: directories.exports, inspect: { _ in true },
+            saveToPhotos: { file, _, _ in saved.insert(file.lastPathComponent) }
+        )
+        protection.recoverSegments(from: directories.segments)
+        XCTAssertEqual(protection.status, FootageStatus(recoveredSegments: 2))
+        protection.saveRecovered()
+        await waitUntil { protection.status == FootageStatus() }
+        XCTAssertEqual(saved, Set(files.map(\.0)), "one video for each")
+    }
+
+    // MARK: - Helpers
+
+    /// Which files cannot be deleted at the moment.
+    private final class Faults: @unchecked Sendable {
+        var undeletable: Set<String> = []
+    }
+
+    /// The names on the list of deleted segments.
+    private func tombstones(_ directories: FootageDirectories) throws -> Set<String> {
+        let list = directories.root.appendingPathComponent("deleted-segments.json")
+        guard FileManager.default.fileExists(atPath: list.path) else { return [] }
+        return try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: list))
     }
 }

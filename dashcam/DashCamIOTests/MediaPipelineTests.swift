@@ -188,6 +188,33 @@ final class MediaPipelineTests: XCTestCase {
         }
     }
 
+    /// The same for a clip that consists of nothing else.
+    @MainActor
+    func testAClipWhoseOnlySegmentWasRecordedButIsGoneIsKept() async throws {
+        for (frames, isFinished) in [(0, false), (0, true), (6, true)] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            var protection = makeProtection(directories) { _ in XCTFail("there is nothing to save") }
+            let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments)
+            let writer = try await writeSegment(in: directories.segments, frames: frames, finish: isFinished).0
+            loop.handle(.started(writer.segment))
+            loop.beginClip(.collision, location: nil, in: protection)
+            try? FileManager.default.removeItem(at: writer.outputURL)
+            loop.handle(SegmentEvent(await finish(writer), of: writer.segment))
+            let clip = loop.endClip(.collision)
+            XCTAssertEqual(clip == nil, frames == 0, "\(frames) frames")
+            for _ in 1...2 {
+                let isLost = frames > 0
+                XCTAssertEqual(protection.status, FootageStatus(incompleteClips: isLost ? 1 : 0, emptyClips: isLost ? 1 : 0))
+                XCTAssertEqual(try protectedClips(directories).map(\.missingFiles), isLost ? [[writer.segment.filename]] : [])
+                protection = makeProtection(directories) { _ in XCTFail("there is nothing to save") }
+                protection.recoverSegments(from: directories.segments)
+            }
+            protection.discardIncomplete()
+            XCTAssertEqual(try protectedClips(directories), [])
+        }
+    }
+
     @MainActor
     func testASegmentInADirectoryThatCannotBeReadIsNotEmpty() async throws {
         let directories = try FootageDirectories()

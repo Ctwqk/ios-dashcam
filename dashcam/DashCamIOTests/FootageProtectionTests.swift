@@ -241,7 +241,8 @@ final class FootageProtectionTests: XCTestCase {
         let next = Segment()
         loop.handle(.started(next))
         loop.handle(.lost(failing, error))
-        XCTAssertNil(loop.endClip(.collision, through: failing.startTime), "nothing came of it")
+        let lost = try XCTUnwrap(loop.endClip(.collision, through: failing.startTime))
+        XCTAssertEqual(protection.condition(of: lost), .incomplete, "nothing came of it, and that is not forgotten")
         loop.beginClip(.collision, location: nil, in: protection)
         try finish(next, in: loop, directories)
         XCTAssertEqual(protection.condition(of: try XCTUnwrap(loop.endClip(.collision))), .complete)
@@ -262,7 +263,7 @@ final class FootageProtectionTests: XCTestCase {
     }
 
     @MainActor
-    func testADiscardedSegmentIsDeletedEvenIfItComesLate() async throws {
+    func testADiscardedSegmentIsDeletedEvenIfItComesLate() throws {
         let directories = try FootageDirectories()
         defer { directories.remove() }
         let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments)
@@ -271,7 +272,7 @@ final class FootageProtectionTests: XCTestCase {
         loop.discardAllSegments()
         try finish(stuck, in: loop, directories)
         XCTAssertTrue(loop.segments.isEmpty)
-        await waitUntil { self.videoFiles(in: directories.segments).isEmpty }
+        XCTAssertEqual(videoFiles(in: directories.segments), [])
     }
 
     func testAPartialSaveIsNeverReportedAsAFullOne() {

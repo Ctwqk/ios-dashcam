@@ -75,12 +75,13 @@ public struct ExportQueue: Equatable, Sendable {
 
     /// Footage from an earlier session the user has not decided about.
     public var recovered: [ProtectedClip] {
-        clips.filter { !isFinished($0) && !isUnreadable($0) && needsApproval($0) && $0.trigger == .recovered }
+        clips.filter { !isFinished($0) && !isUnreadable($0) && needsApproval($0) && isRecovered($0) }
     }
 
-    /// Collision and manual clips that lack segments, or may lack some, and the user has not decided about.
+    /// Collision and manual clips that lack segments, or may lack some, and the user has not decided about. Also footage
+    /// from an earlier session of which nothing is left.
     public var incomplete: [ProtectedClip] {
-        clips.filter { !isFinished($0) && !isUnreadable($0) && needsApproval($0) && $0.trigger != .recovered }
+        clips.filter { !isFinished($0) && !isUnreadable($0) && needsApproval($0) && !isRecovered($0) }
     }
 
     /// Those of the incomplete clips of which there is something to save.
@@ -157,6 +158,9 @@ public struct ExportQueue: Equatable, Sendable {
 
     private func isFinished(_ clip: ProtectedClip) -> Bool { finished.contains(clip.id) }
     private func isUnreadable(_ clip: ProtectedClip) -> Bool { attempts[clip.id]?.failure == .unreadable }
+    private func isRecovered(_ clip: ProtectedClip) -> Bool {
+        clip.trigger == .recovered && !(clip.files.isEmpty && clip.pendingFiles.isEmpty)
+    }
     private func canBeSaved(_ clip: ProtectedClip) -> Bool { !clip.files.isEmpty || retrying.contains(clip.id) }
     private func needsApproval(_ clip: ProtectedClip) -> Bool {
         guard !approved.contains(clip.id) || !canBeSaved(clip) else { return false }

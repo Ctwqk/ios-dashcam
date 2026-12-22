@@ -62,8 +62,8 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
     /// Whether more footage may still come.
     var isWaiting: Bool { !pendingFiles.isEmpty || !awaitedFiles.isEmpty }
 
-    /// Whether there is footage in it, or some may still come.
-    var isWorthKeeping: Bool { !files.isEmpty || isWaiting }
+    /// Whether there is footage in it, or some may still come, or the user has to be told that some is gone.
+    var isWorthKeeping: Bool { !files.isEmpty || isWaiting || !missingFiles.isEmpty }
 
     public init(
         id: String,
@@ -136,12 +136,17 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
         expectedFiles.removeAll { $0 == name }
     }
 
-    /// The files are in Photos, and can be deleted.
-    mutating func markSaved(_ saved: [URL]) {
+    /// The files are in Photos, and can be deleted. If that was all there is, `accepted` is settled as well: missing segments
+    /// the user knew about when saving the rest.
+    mutating func markSaved(_ saved: [URL], accepting accepted: [String] = []) {
         files.removeAll(where: saved.contains)
         let names = saved.map(\.lastPathComponent)
         awaitedFiles.removeAll(where: names.contains)
         savedFiles += names.filter { !savedFiles.contains($0) }
+        guard files.isEmpty, !isWaiting else { return }
+        let settled = missingFiles.filter(accepted.contains)
+        missingFiles.removeAll(where: settled.contains)
+        expectedFiles.removeAll(where: settled.contains)
     }
 
     /// Files were found that nobody knew of, so nobody knows whether that is all, either. Unless the names tell, their place

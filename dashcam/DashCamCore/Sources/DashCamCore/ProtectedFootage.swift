@@ -77,8 +77,11 @@ public struct ProtectedFootage: Sendable {
     /// Where an earlier session left segments, and those of them that may belong to a clip that cannot be read right now.
     private var leftoverDirectory: URL?
     private var leftovers: [URL] = []
-    /// Whether there may be clips nothing is known about, because they could not be read last time.
-    public private(set) var isInaccessible = false
+    /// Clips that could not be read last time, whether they were known before or not.
+    private var unreadable: Set<String> = []
+    private var isStoreUnreadable = false
+    /// Whether some of the clips, or all, could not be read last time.
+    public var isInaccessible: Bool { isStoreUnreadable || !unreadable.isEmpty }
     private var accessFailures = 0
     private var accessRetry: Date?
 
@@ -122,11 +125,16 @@ public struct ProtectedFootage: Sendable {
     ///
     /// Segments that a clip is waiting for join that clip. While a clip cannot be read, or has lost its manifest, the
     /// others might be its. They stay where they are until that is known, or the user has decided about the clip.
+    ///
+    /// Segments the user has deleted are no footage, even if their files are still there.
     @discardableResult
     public mutating func recoverSegments(from directory: URL, now: Date) throws -> Int {
         let before = segmentsOnDisk
         leftoverDirectory = directory
-        let found = Result { try store.videoFiles(in: directory) }
+        let found = Result {
+            let deleted = try tombstones(for: directory).purge()
+            return try store.videoFiles(in: directory).filter { !deleted.contains($0.lastPathComponent) }
+        }
         leftovers = (try? found.get()) ?? []
         resolve(now: now)
         _ = try found.get()
@@ -217,20 +225,21 @@ public struct ProtectedFootage: Sendable {
     public mutating func saved(_ files: [URL], of clip: ProtectedClip, unreadable message: String?, now: Date) throws {
         let current = entries[clip.id]?.clip ?? clip
         var rest = current
-        rest.markSaved(files)
+        rest.markSaved(files, accepting: clip.missingFiles)
         if current.files.contains(where: { !clip.files.contains($0) }) {
             // A late segment joined the clip while it was being saved.
             queue.reopen(clip.id)
         } else if let message {
             queue.failed(clip.id, .unreadable, message: message, now: now)
-        } else if rest.isWaiting {
+        } else if rest.isWaiting || (rest.files.isEmpty && rest.isWorthKeeping) {
+            // More may come, or something has gone missing that the user did not know of.
             queue.reopen(clip.id)
         } else if rest.files.isEmpty {
             queue.succeeded(clip.id)
         }
         entries[clip.id]?.clip = rest
         entries[clip.id]?.isOwnerUnknown = false
-        let removal = Result { try store.remove(files, from: current) }
+        let removal = Result { try store.remove(files, from: current, accepting: clip.missingFiles) }
         reload()
         recoverLeftovers(now: now)
         try removal.get()
@@ -243,7 +252,8 @@ public struct ProtectedFootage: Sendable {
 
     // MARK: - Discarding (only on the user's request)
 
-    // What a writer is still working on goes, too. If the writer finishes it after all, `add` returns `false`.
+    // What a writer is still working on goes, too. If the writer finishes it after all, `add` returns `false`. Until then it
+    // is among the `SegmentTombstones`, in case the app is killed.
 
     public mutating func discardRecovered(now: Date) throws { try discard(queue.recovered, now: now) }
     public mutating func discardIncomplete(now: Date) throws { try discard(queue.incomplete, now: now) }
@@ -280,7 +290,9 @@ public struct ProtectedFootage: Sendable {
         reload()
         if let directory = leftoverDirectory {
             // One by one, because archiving reads the clips again: one that could not be read before may turn up only then.
-            while let id = entries.filter(\.value.isUnresolved).keys.min(), let clip = entries[id]?.clip {
+            // As long as it cannot be read, it stays unresolved.
+            while let id = entries.filter({ $0.value.isUnresolved && isReadable($0.key) }).keys.min(),
+                  let clip = entries[id]?.clip {
                 entries[id]?.isUnresolved = false
                 // Nobody is writing an awaited one any more. What there is of it is moved, but that does not complete it.
                 let here = Set(clip.files.map(\.lastPathComponent))
@@ -326,6 +338,9 @@ public struct ProtectedFootage: Sendable {
                 entries[clip.id]?.backlog = []
                 try store.discard(clip)
                 entries[clip.id] = nil
+                if let recordings = entry?.recordings, let directory = recordings.first?.deletingLastPathComponent() {
+                    try tombstones(for: directory).add(recordings.map(\.lastPathComponent))
+                }
             } catch {
                 firstError = firstError ?? error
             }
@@ -335,12 +350,19 @@ public struct ProtectedFootage: Sendable {
         if let firstError { throw firstError }
     }
 
+    private func tombstones(for directory: URL) -> SegmentTombstones {
+        SegmentTombstones(loopDirectory: directory, fileSystem: store.fileSystem)
+    }
+
+    private func isReadable(_ id: String) -> Bool { !isStoreUnreadable && !unreadable.contains(id) }
+
     /// Reads the clips from disk again. One that cannot be read right now is not gone: it stays as it was known last.
     private mutating func reload() {
         if let listing = try? store.list() {
-            isInaccessible = listing.unreadable.contains { entries[$0] == nil }
+            isStoreUnreadable = false
+            unreadable = Set(listing.unreadable)
             let found = Dictionary(uniqueKeysWithValues: listing.clips.map { ($0.id, $0) })
-            for id in entries.keys where !listing.unreadable.contains(id) {
+            for id in entries.keys where isReadable(id) {
                 entries[id]?.update(found: found[id], isManifestLost: listing.unrecorded.contains(id))
                 if found[id] == nil, let entry = entries[id], !entry.isOpen, !entry.clip.isWorthKeeping { entries[id] = nil }
             }
@@ -350,7 +372,7 @@ public struct ProtectedFootage: Sendable {
                 )
             }
         } else {
-            isInaccessible = true
+            isStoreUnreadable = true
         }
         queue.update(
             entries.values.map(\.clip).sorted { ($0.startDate, $0.id) < ($1.startDate, $1.id) },

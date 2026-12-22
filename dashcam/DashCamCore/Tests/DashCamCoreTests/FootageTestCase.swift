@@ -7,6 +7,9 @@ class FootageTestCase: XCTestCase {
     final class Faults: @unchecked Sendable {
         var unmovable: Set<String> = []
         var unlistable: Set<String> = []
+        /// Of these nobody can tell whether they are directories.
+        var unidentifiable: Set<String> = []
+        var undeletable: Set<String> = []
         /// Decides about each listing of a directory, for one that cannot be read for a while only.
         var refusesToList: (String) -> Bool = { _ in false }
         var isDiskFull = false
@@ -47,12 +50,21 @@ class FootageTestCase: XCTestCase {
 
     /// A new value finds everything on disk, as after a relaunch.
     func makeFootage(backoff: RetryBackoff = RetryBackoff(base: 30, cap: 1800)) -> ProtectedFootage {
+        let store = ProtectedClipStore(directory: protected, fileSystem: makeFileSystem())
+        return ProtectedFootage(store: store, backoff: backoff, incompleteMessage: "incomplete")
+    }
+
+    func makeFileSystem() -> ClipFileSystem {
         let faults = faults
-        let store = ProtectedClipStore(directory: protected, fileSystem: ClipFileSystem(
+        return ClipFileSystem(
             contents: { url in
                 let name = url.lastPathComponent
                 if faults.unlistable.contains(name) || faults.refusesToList(name) { throw CocoaError(.fileReadUnknown) }
                 return try ClipFileSystem.live.contents(url)
+            },
+            isDirectory: { url in
+                if faults.unidentifiable.contains(url.lastPathComponent) { throw CocoaError(.fileReadUnknown) }
+                return try ClipFileSystem.live.isDirectory(url)
             },
             move: { file, destination in
                 if faults.unmovable.contains(file.lastPathComponent) { throw CocoaError(.fileWriteUnknown) }
@@ -72,9 +84,16 @@ class FootageTestCase: XCTestCase {
             read: { file in
                 if faults.isManifestUnreadable { throw CocoaError(.fileReadNoPermission) }
                 return try ClipFileSystem.live.read(file)
+            },
+            remove: { file in
+                if faults.undeletable.contains(file.lastPathComponent) { throw CocoaError(.fileWriteUnknown) }
+                try ClipFileSystem.live.remove(file)
             }
-        ))
-        return ProtectedFootage(store: store, backoff: backoff, incompleteMessage: "incomplete")
+        )
+    }
+
+    func manifest(of id: String) -> URL {
+        protected.appendingPathComponent(id).appendingPathComponent(ProtectedClipStore.manifestName)
     }
 
     func metadata(startingAt offset: TimeInterval = 0) -> ClipMetadata {
