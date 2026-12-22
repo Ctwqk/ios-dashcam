@@ -359,6 +359,9 @@ extension MediaPipelineTests {
 
     private final class Faults: @unchecked Sendable {
         var isMovingBlocked = false
+        var isDiskFull = false
+        var undeletable: Set<String> = []
+        var willList: (String) -> Void = { _ in }
     }
 
     @MainActor
@@ -373,11 +376,7 @@ extension MediaPipelineTests {
         var saved: [String] = []
         let protection = FileProtectionManager(
             directory: directories.protected, exportDirectory: directories.exports,
-            backoff: RetryBackoff(base: 0.05, cap: 0.05),
-            fileSystem: ClipFileSystem(move: { file, destination in
-                if faults.isMovingBlocked { throw CocoaError(.fileWriteUnknown) }
-                try ClipFileSystem.live.move(file, destination)
-            }),
+            backoff: RetryBackoff(base: 0.05, cap: 0.05), fileSystem: makeFileSystem(faults),
             inspect: { $0.lastPathComponent != names[0] },
             saveToPhotos: { file, _, _ in saved.append(file.lastPathComponent) }
         )
@@ -407,5 +406,95 @@ extension MediaPipelineTests {
         protection.discardUnreadable()
         XCTAssertEqual(protection.status, FootageStatus())
         XCTAssertEqual(videoFiles(in: directories.root), [])
+    }
+}
+
+// MARK: - A saved clip that cannot be cleared away
+
+/// What there was of a clip is in Photos, but its damaged manifest is still there. The original one names another segment.
+extension MediaPipelineTests {
+    /// Another segment is deleted, but its file cannot be.
+    @MainActor
+    func testNothingIsLetGoWhileTheDirectoryOfASavedClipCannotBeLookedAt() async throws {
+        try await saveAPart(leaving: 1) { directories, _, faults in
+            let path = directories.protected.path
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: path)
+            var listings = 0
+            faults.willList = {
+                listings += $0 == "protected" ? 1 : 0
+                // It is back right after the attempt to delete what was saved.
+                if listings == 2 { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path) }
+            }
+        }
+    }
+
+    @MainActor
+    func testNothingIsLetGoWhileADamagedManifestCannotBeReplacedOrDeleted() async throws {
+        try await saveAPart(leaving: 0) { _, manifest, faults in
+            (faults.isDiskFull, faults.undeletable) = (true, [manifest.lastPathComponent])
+        }
+    }
+
+    @MainActor
+    private func saveAPart(leaving stuck: Int, _ fail: @escaping (FootageDirectories, URL, Faults) throws -> Void) async throws {
+        let directories = try FootageDirectories()
+        defer { directories.remove() }
+        // To be saved, deleted (one or two of them), still in the loop's directory.
+        let files = (0..<(3 + stuck)).map { _ in directories.segments.appendingPathComponent(Segment().filename) }
+        for file in files { try Data([1]).write(to: file) }
+        let names = files.map(\.lastPathComponent)
+        let (manifest, content) = try makeClip(of: files, lastIs: "pending", directories)
+        let list = directories.root.appendingPathComponent("deleted-segments.json")
+        let deleted = try JSONEncoder().encode(names[1...(1 + stuck)].sorted())
+        try deleted.write(to: list)
+        let faults = Faults()
+        var saved: [String] = []
+        faults.undeletable = Set(names[1..<(1 + stuck)])
+        let protection = FileProtectionManager(
+            directory: directories.protected, exportDirectory: directories.exports,
+            backoff: RetryBackoff(base: 3600, cap: 3600), fileSystem: makeFileSystem(faults), inspect: { _ in true },
+            saveToPhotos: { file, _, _ in
+                saved.append(file.lastPathComponent)
+                if saved.count == 1 { try fail(directories, manifest, faults) }
+            }
+        )
+        protection.recoverSegments(from: directories.segments)
+        protection.saveIncomplete()
+        await waitUntil { protection.savedCount == 1 && !protection.status.isExporting }
+        XCTAssertEqual(try Data(contentsOf: manifest), Data("{".utf8), "still damaged")
+        XCTAssertFalse(protection.isIdle, "it is tried again")
+        XCTAssertEqual(protection.status.recoveredSegments, 0)
+        protection.discardRecovered()
+        XCTAssertEqual(videoFiles(in: directories.segments), names.suffix(1), "it may belong to the clip")
+        XCTAssertEqual(try Data(contentsOf: list), deleted)
+        (faults.isDiskFull, faults.undeletable) = (false, [])
+        try content.write(to: manifest)
+        protection.retryExports()
+        XCTAssertEqual(protection.status, FootageStatus(incompleteClips: 1), "it lacks what is deleted")
+        XCTAssertEqual(try protectedNames(directories), names.suffix(1))
+        protection.saveIncomplete()
+        await waitUntil { protection.status == FootageStatus() }
+        XCTAssertEqual(saved, names.prefix(1) + names.suffix(1))
+    }
+
+    private func makeFileSystem(_ faults: Faults) -> ClipFileSystem {
+        ClipFileSystem(
+            contents: { directory in
+                faults.willList(directory.lastPathComponent)
+                return try ClipFileSystem.live.contents(directory)
+            },
+            move: { file, destination in
+                if faults.isMovingBlocked { throw CocoaError(.fileWriteUnknown) }
+                try ClipFileSystem.live.move(file, destination)
+            },
+            write: { data, file in
+                if faults.isDiskFull { throw CocoaError(.fileWriteOutOfSpace) }
+                try ClipFileSystem.live.write(data, file)
+            },
+            remove: { file in
+                if faults.undeletable.contains(file.lastPathComponent) { throw CocoaError(.fileWriteUnknown) }
+                try ClipFileSystem.live.remove(file)
+            }
+        )
     }
 }

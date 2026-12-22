@@ -10,6 +10,19 @@ extension ProtectedFootage {
         case incomplete
     }
 
+    /// When to look again at what could not be read or written.
+    struct AccessRetry: Sendable {
+        private var failures = 0
+        private(set) var date: Date?
+
+        func isDue(at now: Date) -> Bool { date.map { $0 <= now } ?? true }
+
+        mutating func failed(_ backoff: RetryBackoff, now: Date) {
+            failures += 1
+            date = now.addingTimeInterval(backoff.delay(afterFailures: failures))
+        }
+    }
+
     /// What `ProtectedFootage` knows about one clip.
     struct Entry: Sendable {
         var clip: ProtectedClip
@@ -58,6 +71,12 @@ extension ProtectedFootage {
         var isUnplayable: Bool {
             backlog.isEmpty && clip.filesElsewhere.isEmpty
                 && clip.files.allSatisfy { unplayable.contains($0.lastPathComponent) }
+        }
+
+        /// Whether there is nothing left to do for the clip, if it has no footage on disk any more. Without a manifest that says
+        /// so (`isRecorded`), segments elsewhere may still turn out to be its, until its directory is gone as well.
+        func isOver(isRecorded: Bool) -> Bool {
+            !isOpen && !clip.isWorthKeeping && (isRecorded || !isOwnerUnknown || !isUnfinished)
         }
 
         /// Whether a part of it is saved, and its manifest is back since it was `known`, and names segments nobody knew of

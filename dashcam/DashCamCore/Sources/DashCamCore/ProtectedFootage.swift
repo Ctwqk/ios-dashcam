@@ -39,8 +39,7 @@ public struct ProtectedFootage: Sendable {
     private var wronglyDeleted: Set<URL> = []
     /// Whether some of the clips, or all, or the list of deleted segments could not be read last time.
     public var isInaccessible: Bool { isStoreUnreadable || !unreadable.isEmpty || isDeletedUnreadable }
-    private var accessFailures = 0
-    private var accessRetry: Date?
+    private var accessRetry = AccessRetry()
 
     /// `incompleteMessage` is the `waitingReason` of a clip with segments that could not be moved so far.
     public init(store: ProtectedClipStore, backoff: RetryBackoff, incompleteMessage: String) {
@@ -158,7 +157,7 @@ public struct ProtectedFootage: Sendable {
         checkDeleted(now: now)
         // The user may have decided about what there is of it, but there may be more.
         takeOverManifests(now: now)
-        if needsResolving, accessRetry ?? .distantPast <= now { resolve(now: now) }
+        if needsResolving, accessRetry.isDue(at: now) { resolve(now: now) }
         // Putting a clip in order may tell whose the other segments are not.
         defer { recoverLeftovers(now: now) }
         var tried: Set<String> = []
@@ -173,7 +172,7 @@ public struct ProtectedFootage: Sendable {
 
     /// When `next(now:)` is worth asking again.
     public var nextRetry: Date? {
-        let resolving = isResolvable ? .distantPast : needsResolving ? accessRetry ?? .distantPast : nil
+        let resolving = isResolvable ? .distantPast : needsResolving ? accessRetry.date ?? .distantPast : nil
         return [queue.nextRetry, resolving].compactMap { $0 }.min()
     }
 
@@ -224,6 +223,8 @@ public struct ProtectedFootage: Sendable {
         let removal = Result { try store.remove(files, from: current, accepting: clip.missingFiles, isGuessed: isGuessed) }
         entries[clip.id]?.settle(removal)
         reload()
+        // Not at once: its manifest may only be out of reach for a moment.
+        if entries[clip.id]?.isUnfinished == true, accessRetry.isDue(at: now) { accessRetry.failed(backoff, now: now) }
         recoverLeftovers(now: now)
         try removal.get()
     }
@@ -342,11 +343,9 @@ public struct ProtectedFootage: Sendable {
             }
         }
         if !isInaccessible, !hasUnfinished {
-            accessFailures = 0
-            accessRetry = nil
-        } else if isRetry || accessRetry == nil {
-            accessFailures += 1
-            accessRetry = now.addingTimeInterval(backoff.delay(afterFailures: accessFailures))
+            accessRetry = AccessRetry()
+        } else if isRetry || accessRetry.date == nil {
+            accessRetry.failed(backoff, now: now)
         }
         updateQueue()
         recoverLeftovers(now: now)
@@ -474,7 +473,7 @@ public struct ProtectedFootage: Sendable {
                 entries[id]?.update(found: found[id], isManifestLost: listing.unrecorded.contains(id))
                 // What was saved, or what the user said, was only about what there was without the manifest.
                 if let known, entries[id]?.hasMore(than: known, except: store.deleted) == true { queue.reopen(id) }
-                if found[id] == nil, let entry = entries[id], !entry.isOpen, !entry.clip.isWorthKeeping { entries[id] = nil }
+                if found[id] == nil, entries[id]?.isOver(isRecorded: listing.finished.contains(id)) == true { entries[id] = nil }
             }
             for clip in listing.clips where entries[clip.id] == nil {
                 entries[clip.id] = Entry(found: clip, isManifestLost: listing.unrecorded.contains(clip.id))

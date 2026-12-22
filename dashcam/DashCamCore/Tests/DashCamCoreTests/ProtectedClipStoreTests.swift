@@ -256,6 +256,39 @@ final class ProtectedClipStoreTests: XCTestCase {
         XCTAssertEqual(try clips().first?.files, [clip.files[2]])
     }
 
+    /// Only then is it certain that no other segment belongs to the clip.
+    func testRemovingEndsWithAManifestThatMakesSenseOrWithoutADirectory() throws {
+        let clip = store.protect(try writeSegments(1), metadata: metadata(.manual)).clip
+        let manifest = clip.directory.appendingPathComponent(ProtectedClipStore.manifestName)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: store.directory.path)
+        XCTAssertThrowsError(try store.remove(clip.files, from: clip))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: store.directory.path)
+
+        let isFull: @Sendable (Data, URL) throws -> Void = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+        try Data("{".utf8).write(to: manifest)
+        let stuck = ProtectedClipStore(directory: store.directory, fileSystem: ClipFileSystem(write: isFull, remove: { file in
+            if file == manifest { throw CocoaError(.fileWriteUnknown) }
+            try ClipFileSystem.live.remove(file)
+        }))
+        XCTAssertThrowsError(try stuck.remove(clip.files, from: clip))
+        XCTAssertEqual(try names(in: clip.directory), [manifest.lastPathComponent])
+
+        // `rmdir` refuses it.
+        let hidden = clip.directory.appendingPathComponent(".hidden")
+        try Data().write(to: hidden)
+        let full = ProtectedClipStore(directory: store.directory, fileSystem: ClipFileSystem(write: isFull))
+        XCTAssertThrowsError(try full.remove(clip.files, from: clip))
+        XCTAssertEqual(try names(in: clip.directory), [hidden.lastPathComponent])
+        try store.remove(clip.files, from: clip)
+        XCTAssertEqual(try names(in: clip.directory), [hidden, manifest].map(\.lastPathComponent))
+        XCTAssertEqual(try clips(), [], "the manifest says that all is saved")
+
+        try FileManager.default.removeItem(at: hidden)
+        try full.remove(clip.files, from: clip)
+        XCTAssertEqual(try names(in: store.directory), [])
+        XCTAssertNoThrow(try full.remove(clip.files, from: clip), "it is gone")
+    }
+
     func testAClipThatCannotBeListedIsReportedAndNotTouched() throws {
         let files = try writeSegments(2)
         let first = store.protect([files[0]], metadata: metadata(.manual)).clip
