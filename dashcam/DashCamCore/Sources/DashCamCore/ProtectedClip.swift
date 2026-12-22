@@ -53,6 +53,9 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
     /// Whether `expectedFiles` is known to be the full list. It is not while the clip is being put together, nor if the
     /// app was killed before that was finished or the manifest is lost.
     public internal(set) var isSealed: Bool
+    /// Whether the user wanted to delete the clip, but it is still here because that failed. It may be deleted at the second
+    /// attempt, or saved if the user says so, but never by itself. Late segments still belong to it.
+    public internal(set) var isUndeleted: Bool
 
     /// Whether nothing is missing. Only such a clip may be saved without asking the user.
     public var isComplete: Bool { isSealed && hasEverything }
@@ -78,7 +81,8 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
         awaitedFiles: [String] = [],
         missingFiles: [String] = [],
         savedFiles: [String] = [],
-        isSealed: Bool = true
+        isSealed: Bool = true,
+        isUndeleted: Bool = false
     ) {
         self.id = id
         self.directory = directory
@@ -93,6 +97,7 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
         self.missingFiles = missingFiles
         self.savedFiles = savedFiles
         self.isSealed = isSealed
+        self.isUndeleted = isUndeleted
     }
 
     /// When the recording of one of its files began, as far as its name tells.
@@ -174,6 +179,20 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
         missingFiles.removeAll(where: names.contains)
         let accountedFor = names.union(pendingFiles).union(awaitedFiles).union(missingFiles).union(savedFiles)
         missingFiles += expectedFiles.filter { !accountedFor.contains($0) }
+    }
+
+    /// So far nothing was known but what is in the directory. Now there is a manifest after all, and `recorded` is the clip
+    /// as it says. Whatever only the manifest knows is taken over; what has become of the files since then is known here.
+    mutating func complete(from recorded: ProtectedClip) {
+        let known = self
+        self = recorded
+        isUndeleted = known.isUndeleted || recorded.isUndeleted
+        savedFiles += known.savedFiles.filter { !savedFiles.contains($0) }
+        pendingFiles.removeAll(where: savedFiles.contains)
+        awaitedFiles.removeAll(where: savedFiles.contains)
+        missingFiles.removeAll(where: savedFiles.contains)
+        adopt(known.expectedFiles)
+        update(found: files)
     }
 
     private mutating func list(_ name: String) {

@@ -31,8 +31,9 @@ simulator has no camera, so the live preview is replaced by the app's "camera un
 - **Recovery**: segments left behind by an earlier session (crash, flat battery, app closed) are never deleted at launch.
   They are moved to `protected/`, and the HUD offers to save or delete them. Those that belong to a collision or manual
   save join it. While a clip cannot be read, or has lost its manifest and waits for a decision, the other segments stay
-  where they are, because they might be its. That also holds if the manifest is damaged only after it was read. Segments
-  you have deleted are never offered again, nor added to another clip, even if the file could not be deleted at the time.
+  where they are, because they might be its. That also holds if the manifest is damaged only after it was read; if it can be
+  read again later, the clip first gets the segments it names. Segments you have deleted are never offered again, nor added
+  to another clip, even if the file could not be deleted at the time.
 - **Incomplete clips**: if a segment of a save is gone, or its writer failed or got stuck, the rest stays protected. It
   is not saved as if it were everything: the HUD says that segments are missing, and offers to save the rest anyway or
   to delete it. A segment that comes late still joins its clip, which is then saved by itself, or is deleted if the clip
@@ -125,10 +126,15 @@ later than the last change of the file, because then the clock was set back.
 
 **What the user deletes stays deleted.** A writer may still be busy with a segment of a deleted clip, and a file may
 refuse to be deleted. Such segments are on a list, `deleted-segments.json` next to `segments/`, until their files are
-gone. When the writer is done, the file is deleted at once; the next launch deletes what is left on the list before it
-looks for footage. No clip waits for such a segment, and one whose manifest names it does not get it: there it counts as
-missing. The list is written before anything of the clip is deleted. If that fails, for example on a full disk, the clip
-stays as it is, and the HUD says that it could not be deleted.
+gone. That includes a segment whose writer is stuck for so long that the loop has moved on past it: it never gets back
+into the loop. When the writer is done, the file is deleted at once; the next launch deletes what is left on the list. No
+clip waits for such a segment, and one whose manifest names it does not get it: there it counts as missing. If an earlier
+version has moved it into a clip already, it is deleted there, and stays on the list until the manifest says that it is
+missing. While the list cannot be read, clips of an earlier session are not saved.
+
+The list is written before anything of a clip is deleted. If that fails, for example on a full disk, the clip stays as it
+is, and the HUD says that it could not be deleted. It still gets a segment that comes late, but it is not saved by itself
+any more, not even after a relaunch: the HUD offers to delete it again or to save it after all.
 
 ## Permissions
 
@@ -160,8 +166,8 @@ contains the original author's team ID). The camera, motion sensors and GPS only
 
 ## Tests
 
-The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 171 XCTest cases).
-Another 38 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
+The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 192 XCTest cases).
+Another 46 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
 
 ```bash
 make test-core        # swift test on the macOS host (also works on Linux: cd dashcam/DashCamCore && swift test)
@@ -175,13 +181,15 @@ What the tests cover: loop-buffer eviction order and limits; collision threshold
 at 50 Hz, and the debounce window; storage quota maths (how many segments to drop for a given shortfall); protecting,
 recovering and removing clips on disk, also when files cannot be moved, manifests cannot be written or are lost,
 directories cannot be read (also only for a moment), or the app is killed in between; segments that are missing, late or
-unfinished, and whose they are; deleted segments whose files stay or come back; recording order without a manifest; when
+unfinished, and whose they are; deleted segments whose files stay, come back or are in a clip already; clips that could
+not be deleted; recording order without a manifest; when
 sensors stop during a pause; export order, retry delays and what waits for the user; file-name format, round-trip
 parsing and rejection of foreign files; configuration persistence and range validation; encoder bit-rate based size
 estimates; thermal frame-rate throttling; clip metadata; out-of-order and stuck writers, and stop barriers.
 The simulator adapter tests verify playable H.264 output, a two-segment passthrough merge, rejection of corrupt input,
 an unfinished segment that is still playable, protecting out of the loop (full, shrinking), clips whose impact segment
-cannot be moved, failed, or comes after the timeout or after its clip was deleted, segments that are empty and ones that
+cannot be moved, failed, or comes after the timeout, after its clip was deleted or after the loop was discarded, segments
+that are empty and ones that
 cannot be found, segments in an uncertain order, partial saves that say so, recovery at launch, failed saves that keep
 the footage and are retried, damaged segments and ones that cannot be read for a moment, overlapping interruptions,
 cancelled restarts, observer registration, and runtime-error pausing and back-off.

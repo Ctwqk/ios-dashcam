@@ -1,0 +1,71 @@
+import Foundation
+
+extension ProtectedFootage {
+    /// What `ProtectedFootage` knows about one clip.
+    struct Entry: Sendable {
+        var clip: ProtectedClip
+        /// Segments of the clip that are still in the loop's directory. The loop no longer knows them, so it cannot delete
+        /// them. The manifest names them too, for the case that the app is killed now.
+        var backlog: [URL] = []
+        /// What writers are still working on, for the clip.
+        var recordings: [URL] = []
+        /// More footage is still being added.
+        var isOpen = false
+        /// Whether the manifest says the same as `clip`.
+        var isRecorded = true
+        /// Whether it is from an earlier session, and its pending segments have not been looked for yet.
+        var isUnresolved = false
+        /// Whether its manifest never could be used so far, so that nothing is known but what is in its directory.
+        var isGuessed = false
+        /// Whether its manifest was lost or damaged when it was read last.
+        var isManifestLost = false
+        /// Whether the user has decided about the clip, or it was saved, since its manifest was lost.
+        var isSettled = false
+        /// Whether the manifest knows if the user has tried to delete the clip.
+        var isNoted = true
+
+        /// Whether segments elsewhere may be its without anybody knowing.
+        var isOwnerUnknown: Bool { isManifestLost && !isSettled }
+
+        var isRetrying: Bool { !backlog.isEmpty || !isRecorded }
+
+        mutating func add(_ parts: [ClipPart]) {
+            for part in parts {
+                recordings.removeAll { $0.lastPathComponent == part.filename }
+                switch part {
+                case .file(let file):
+                    clip.confirm(part.filename)
+                    clip.expect(part.filename)
+                    if !backlog.contains(file) { backlog.append(file) }
+                case .awaited(let file):
+                    clip.awaitWriter(of: part.filename)
+                    recordings.append(file)
+                case .lost: clip.miss(part.filename)
+                case .empty: clip.forget(part.filename)
+                }
+            }
+        }
+
+        /// `found` is the clip as it is on disk, or `nil` if there is no footage in its directory.
+        mutating func update(found: ProtectedClip?, isManifestLost: Bool) {
+            if isGuessed, !isManifestLost, let found { return complete(from: found) }
+            clip.update(found: found?.files ?? [])
+            // Without it, the next launch could not tell whether the clip is complete.
+            if isManifestLost, clip.isSealed || isOpen { isRecorded = false }
+            // Only a manifest that makes sense again proves that this is over.
+            guard found != nil else { return }
+            self.isManifestLost = isManifestLost
+            if !isManifestLost { isSettled = false }
+        }
+
+        /// Its manifest is back, and may name segments elsewhere. Nothing there is nobody's before they have been looked for.
+        private mutating func complete(from found: ProtectedClip) {
+            clip.complete(from: found)
+            if clip != found { isRecorded = false }
+            if clip.isWaiting { isUnresolved = true }
+            isGuessed = false
+            isManifestLost = false
+            isSettled = false
+        }
+    }
+}

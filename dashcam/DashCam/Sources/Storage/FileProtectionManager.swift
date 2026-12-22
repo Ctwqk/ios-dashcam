@@ -186,6 +186,13 @@ final class FileProtectionManager: ObservableObject {
         exportPending()
     }
 
+    /// Saves the complete clips that could not be deleted.
+    func saveUndeleted() {
+        footage.approveUndeleted()
+        publish()
+        exportPending()
+    }
+
     // MARK: - Discard (only on the user's request)
 
     func discardRecovered() {
@@ -194,6 +201,10 @@ final class FileProtectionManager: ObservableObject {
 
     func discardIncomplete() {
         discard { try $0.discardIncomplete(now: Date()) }
+    }
+
+    func discardUndeleted() {
+        discard { try $0.discardUndeleted(now: Date()) }
     }
 
     func discardFailed() {
@@ -333,7 +344,8 @@ final class FileProtectionManager: ObservableObject {
             recoveredSegments: footage.recoveredSegments,
             unreadableSegments: footage.unreadableSegments,
             isInaccessible: footage.isInaccessible,
-            hasUndeletedFootage: footage.hasUndeletedClips
+            hasUndeletedFootage: footage.hasUndeletedClips,
+            undeletedClips: footage.undeletedClips
         )
     }
 

@@ -56,8 +56,9 @@ final class LoopBufferManager: ObservableObject {
     /// Set from the failure of a writer until the next one starts: nothing is being recorded.
     private var gap: Segment?
     private var newestFinished = Date.distantPast
-    /// Segments the user has discarded before their writers were done, by file name. They are not `unfinished` any more, so
-    /// that no clip can wait for them.
+    /// Segments that nobody wants any more although their writers are not done, by file name: the user has discarded them, or
+    /// the loop has moved on past them. They are not `unfinished` any more, so that no clip can wait for them. When the
+    /// writer is done after all, they are deleted instead of getting back into the loop.
     private var unwanted: Set<String> = []
 
     /// The clips that unfinished segments belong to, by file name. The clip may have ended, or been deleted by the user,
@@ -119,7 +120,7 @@ final class LoopBufferManager: ObservableObject {
         }
     }
 
-    /// Whatever the writer has to say about a segment the user has deleted, its file goes right now, and nothing is missing.
+    /// Whatever the writer has to say about a segment nobody wants any more, its file goes right now, and nothing is missing.
     private func close(_ segment: Segment, with report: (Segment) -> Void) {
         unfinished.removeAll { $0.id == segment.id }
         if isUnwanted(segment) {
@@ -129,7 +130,7 @@ final class LoopBufferManager: ObservableObject {
         }
     }
 
-    /// Whether the user has deleted the loop or the clip that the segment belongs to.
+    /// Whether the user has deleted the loop or the clip that the segment belongs to, or the loop is past it.
     private func isUnwanted(_ segment: Segment) -> Bool {
         if unwanted.remove(segment.filename) != nil { return true }
         guard let claim = claims[segment.filename], claim.protection.condition(of: claim.clip) == nil else { return false }
@@ -181,15 +182,14 @@ final class LoopBufferManager: ObservableObject {
     }
 
     /// Delete all buffer segment files and clear the list. Segments that are not finished yet are deleted when they are,
-    /// unless a clip is waiting for them.
+    /// unless a clip is waiting for them. If the app is closed before that, the next launch deletes them; that goes for those
+    /// the loop is past as well.
     func discardAllSegments() {
         deleteNow(buffer.removeAll())
         lost.removeAll()
-        let unfinishedNames = unfinished.map(\.filename).filter { claims[$0] == nil }
-        unwanted.formUnion(unfinishedNames)
-        unfinished.removeAll { unwanted.contains($0.filename) }
+        giveUp { _ in true }
         do {
-            try tombstones.add(unfinishedNames)
+            try tombstones.add(unwanted.sorted())
         } catch {
             Log.storage.error("could not note which segments are deleted: \(error.localizedDescription)")
         }
@@ -266,13 +266,20 @@ final class LoopBufferManager: ObservableObject {
         totalBufferDuration = buffer.totalDuration
     }
 
+    /// Nobody waits any more for the unfinished segments that `isObsolete` picks, except for those a clip is waiting for.
+    private func giveUp(_ isObsolete: (Segment) -> Bool) {
+        let obsolete = unfinished.filter { isObsolete($0) && claims[$0.filename] == nil }.map(\.filename)
+        unwanted.formUnion(obsolete)
+        unfinished.removeAll { unwanted.contains($0.filename) }
+    }
+
     /// Deletes what fell off the back of the loop. A gap before what is left is none any more, and nobody misses a segment
-    /// from that time whose writer is stuck.
+    /// from that time whose writer is stuck. That segment is not forgotten, though: its writer may still be done one day.
     private func evict(_ evicted: [Segment]) {
         guard !evicted.isEmpty else { return }
         if let oldest = buffer.segments.first {
             lost.removeAll { $0.startTime < oldest.startTime }
-            unfinished.removeAll { $0.startTime < oldest.startTime }
+            giveUp { $0.startTime < oldest.startTime }
         }
         delete(evicted)
     }

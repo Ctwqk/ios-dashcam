@@ -20,6 +20,8 @@ struct FootageStatus: Equatable {
     var isInaccessible = false
     /// Whether there still is footage the user wanted to delete, because that failed.
     var hasUndeletedFootage = false
+    /// Collision and manual clips among it that lack nothing; the user decides whether to delete or to save them.
+    var undeletedClips = 0
 }
 
 /// What an attempt to save a clip led to.

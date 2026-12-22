@@ -4,7 +4,7 @@ import Foundation
 /// there: because a writer is still busy with them, or because deleting them failed.
 ///
 /// The list is on disk, next to the loop's directory. Otherwise the next launch would take such a file for footage of an
-/// earlier session and recover it. A name leaves the list only when its file is certainly gone.
+/// earlier session and recover it. A name leaves the list only when its file is certainly gone, and no clip has it, either.
 ///
 /// Every method reads the list again, so any number of values can share it, on one thread.
 public struct SegmentTombstones: Sendable {
@@ -34,9 +34,23 @@ public struct SegmentTombstones: Sendable {
 
     /// Deletes the files of segments that no writer is busy with any more. They are gone when this returns. If it throws,
     /// those that are not are on the list, unless that could not be written, either.
-    public func delete(_ names: [String]) throws {
+    public func delete(_ names: [String]) throws { try delete(names, keeping: []) }
+
+    /// Deletes everything on the list. Call at launch, when there are no writers. The names in `needed` stay on the list even
+    /// if their files are gone from the loop's directory. Returns the names of the files that are still there, which must not
+    /// be taken for footage. Throws if the list cannot be read right now.
+    @discardableResult
+    public func purge(keeping needed: Set<String> = []) throws -> Set<String> {
+        let names = try read()
+        try? delete(names.sorted(), keeping: needed)
+        return names.filter { !isGone($0) }
+    }
+
+    // MARK: - Private
+
+    private func delete(_ names: [String], keeping needed: Set<String>) throws {
         var firstError: Error?
-        var remaining: Set<String> = []
+        var remaining = needed.intersection(names)
         for name in names {
             do {
                 try remove(name)
@@ -48,16 +62,6 @@ public struct SegmentTombstones: Sendable {
         try update { $0 = $0.subtracting(names).union(remaining) }
         if let firstError { throw firstError }
     }
-
-    /// Deletes everything on the list. Call at launch, when there are no writers. Returns the names of the files that are
-    /// still there, which must not be taken for footage. Throws if the list cannot be read right now.
-    public func purge() throws -> Set<String> {
-        let names = try read()
-        try? delete(names.sorted())
-        return names.filter { !isGone($0) }
-    }
-
-    // MARK: - Private
 
     private func file(_ name: String) -> URL { loopDirectory.appendingPathComponent(name) }
 

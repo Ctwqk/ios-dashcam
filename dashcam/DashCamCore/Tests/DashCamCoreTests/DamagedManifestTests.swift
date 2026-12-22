@@ -73,6 +73,92 @@ final class DamagedManifestTests: FootageTestCase {
         }
     }
 
+    /// The manifest is damaged at launch already. When it is back, it names a segment that is still in the loop's directory.
+    func testAClipGetsItsSegmentsOnceItsManifestIsBack() throws {
+        for (damage, isAwaited) in [("{", true), ("{", false), (nil, true), (nil, false)] {
+            for isApproved in [false, true] {
+                let files = try writeSegments(4)
+                let (id, manifest) = try makeClip(Array(files[..<3]), isAwaited: isAwaited)
+                try damageManifest(of: id, damage)
+                var footage = makeFootage()
+                XCTAssertEqual(try footage.recoverSegments(from: loop, now: time(0)), 0)
+                XCTAssertNil(footage.next(now: .distantFuture))
+                XCTAssertEqual(footage.recoveredSegments, 0)
+
+                try manifest.write(to: self.manifest(of: id))
+                if isApproved {
+                    footage.approveIncomplete()
+                } else {
+                    footage.retryNow(now: time(0))
+                }
+                let clip = footage.next(now: time(0))
+                XCTAssertEqual(clip.map { names($0.files) }, isAwaited && !isApproved ? nil : names(Array(files[..<3])))
+                XCTAssertEqual(footage.condition(of: id), isAwaited ? .incomplete : .complete)
+                XCTAssertEqual(names(try reloaded(id).files), names(Array(files[..<3])))
+                XCTAssertEqual(try reloaded(id).awaitedFiles, isAwaited ? names([files[1]]) : [])
+                XCTAssertEqual(try reloaded(id).pendingFiles, [])
+                XCTAssertEqual(footage.recoveredSegments, 1, "only the one that belongs to nobody")
+                XCTAssertEqual(try contents(of: loop), [])
+                try footage.discardRecovered(now: time(0))
+                XCTAssertEqual(try contents(of: protected), [id], "there is no other clip")
+                try FileManager.default.removeItem(at: protected.appendingPathComponent(id))
+            }
+        }
+    }
+
+    /// The manifest comes back without the user or a retry asking for it: something else reads the clips again.
+    func testNoSegmentIsTakenFromAClipWhoseManifestIsBackBeforeItIsLookedFor() throws {
+        let files = try writeSegments(4)
+        let (id, manifest) = try makeClip(Array(files[..<3]), isAwaited: false)
+        var footage = makeFootage()
+        let other = try XCTUnwrap(footage.protect([.lost("seg_gone.mov")], metadata: metadata(), location: nil, now: time(0)))
+        try damageManifest(of: id, "{")
+        footage = makeFootage()
+        try footage.recoverSegments(from: loop, now: time(0))
+        try manifest.write(to: self.manifest(of: id))
+        footage.failed(try reloaded(other), .retryable, message: "", now: time(0))
+        XCTAssertEqual(footage.recoveredSegments, 0)
+        try footage.saved([], of: try reloaded(other), unreadable: nil, now: time(0))
+        XCTAssertEqual(footage.recoveredSegments, 0)
+        XCTAssertEqual(footage.nextRetry, .distantPast)
+        XCTAssertEqual(footage.next(now: time(0)).map { names($0.files) }, names(Array(files[..<3])))
+        XCTAssertEqual(footage.recoveredSegments, 1)
+    }
+
+    /// The manifest is from before one of the files was saved.
+    func testAManifestThatIsBackDoesNotUndoWhatHappenedMeanwhile() throws {
+        let files = try writeSegments(3)
+        let (id, manifest) = try makeClip(files, isAwaited: false)
+        try damageManifest(of: id, "{")
+        var footage = makeFootage()
+        try footage.recoverSegments(from: loop, now: time(0))
+        footage.approveIncomplete()
+        let clip = try XCTUnwrap(footage.next(now: time(0)))
+        XCTAssertEqual(names(clip.files), names([files[0], files[2]]))
+        faults.isDiskFull = true
+        XCTAssertThrowsError(try footage.saved([clip.files[0]], of: clip, unreadable: "damaged", now: time(0)))
+        try Data("0".utf8).write(to: clip.files[0]) // as if it could not be deleted
+        faults.isDiskFull = false
+
+        try manifest.write(to: self.manifest(of: id))
+        footage.retryNow(now: time(0))
+        XCTAssertEqual(footage.next(now: time(0)).map { names($0.files) }, names([files[1], files[2]]))
+        XCTAssertEqual(try reloaded(id).savedFiles, names([files[0]]))
+        XCTAssertEqual(names(try reloaded(id).files), names([files[1], files[2]]), "deleted, or at least not saved again")
+    }
+
+    /// A clip whose second segment could not be moved so far, or is not finished, and its manifest.
+    private func makeClip(_ files: [URL], isAwaited: Bool) throws -> (id: String, manifest: Data) {
+        var footage = makeFootage()
+        faults.unmovable = Set(names([files[1]]))
+        defer { faults.unmovable = [] }
+        let id = try XCTUnwrap(footage.protect(
+            files.map { isAwaited && $0 == files[1] ? .awaited($0) : .file($0) },
+            metadata: metadata(), location: nil, now: time(0)
+        ))
+        return (id, try Data(contentsOf: manifest(of: id)))
+    }
+
     /// The clip had lost everything, and now its directory is gone as well. That proves nothing about other segments.
     func testAClipThatVanishesAfterItsManifestWasDamagedKeepsSegmentsBack() throws {
         let files = try writeSegments(1)

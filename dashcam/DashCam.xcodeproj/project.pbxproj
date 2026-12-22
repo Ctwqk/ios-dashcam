@@ -37,6 +37,7 @@
 		E10000000000000000000019 /* MediaPipelineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000000B /* MediaPipelineTests.swift */; };
 		E10000000000000000000029 /* FootageProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000002B /* FootageProtectionTests.swift */; };
 		E10000000000000000000039 /* UncertainFootageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000003B /* UncertainFootageTests.swift */; };
+		E10000000000000000000049 /* LateWriterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000004B /* LateWriterTests.swift */; };
 		E1000000000000000000001E /* DashCamCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000012 /* DashCamCore */; };
 		E1000000000000000000001F /* LoopBufferManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43FBE32F67E9E700D15C2D /* LoopBufferManager.swift */; };
 /* End PBXBuildFile section */
@@ -68,6 +69,7 @@
 		E1000000000000000000000B /* MediaPipelineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPipelineTests.swift; sourceTree = "<group>"; };
 		E1000000000000000000002B /* FootageProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FootageProtectionTests.swift; sourceTree = "<group>"; };
 		E1000000000000000000003B /* UncertainFootageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UncertainFootageTests.swift; sourceTree = "<group>"; };
+		E1000000000000000000004B /* LateWriterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LateWriterTests.swift; sourceTree = "<group>"; };
 		E10000000000000000000001 /* DashCamIOTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = DashCamIOTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -336,6 +338,7 @@
                 E10000000000000000000019 /* MediaPipelineTests.swift in Sources */,
                 E10000000000000000000029 /* FootageProtectionTests.swift in Sources */,
                 E10000000000000000000039 /* UncertainFootageTests.swift in Sources */,
+                E10000000000000000000049 /* LateWriterTests.swift in Sources */,
                 E1000000000000000000001F /* LoopBufferManager.swift in Sources */,
             );
             runOnlyForDeploymentPostprocessing = 0;

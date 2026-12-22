@@ -358,7 +358,7 @@ private struct FootageStatusView: View {
     @ObservedObject var viewModel: DashcamViewModel
     @State private var pendingDiscard: Discard?
 
-    private enum Discard { case failed, incomplete, recovered, unreadable }
+    private enum Discard { case failed, incomplete, undeleted, recovered, unreadable }
 
     private var footage: FootageStatus { viewModel.footage }
     private var isIdle: Bool { viewModel.recordingState == .idle }
@@ -386,7 +386,12 @@ private struct FootageStatusView: View {
                 }
             }
             if footage.hasUndeletedFootage {
-                row(Text("footage.deleteFailed")) {}
+                row(Text("footage.deleteFailed")) {
+                    if isIdle, footage.undeletedClips > 0 {
+                        Button("alert.saveToPhotos") { viewModel.saveUndeletedFootage() }
+                        discardButton(.undeleted)
+                    }
+                }
             }
             if footage.isInaccessible {
                 row(Text("footage.inaccessible")) {
@@ -431,6 +436,7 @@ private struct FootageStatusView: View {
         switch discard {
         case .failed: viewModel.discardFailedFootage()
         case .incomplete: viewModel.discardIncompleteFootage()
+        case .undeleted: viewModel.discardUndeletedFootage()
         case .recovered: viewModel.discardRecoveredFootage()
         case .unreadable: viewModel.discardUnreadableFootage()
         }

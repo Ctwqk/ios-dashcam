@@ -193,6 +193,14 @@ final class DashcamViewModel: ObservableObject {
         fileProtection.discardIncomplete()
     }
 
+    func saveUndeletedFootage() {
+        fileProtection.saveUndeleted()
+    }
+
+    func discardUndeletedFootage() {
+        fileProtection.discardUndeleted()
+    }
+
     func saveRecoveredFootage() {
         fileProtection.saveRecovered()
     }

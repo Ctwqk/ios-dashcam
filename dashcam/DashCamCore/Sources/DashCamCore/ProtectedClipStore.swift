@@ -66,7 +66,8 @@ public struct ClipFileSystem: Sendable {
 /// A clip whose manifest is lost is still found, but nobody can tell whether it is complete (`ProtectedClip.isSealed`). A
 /// damaged manifest is found even if no segment has been moved yet, because there must be some that belong to it.
 ///
-/// Nothing in here deletes footage except `remove(_:from:)` (which `prepare()` finishes if need be) and `discard(_:)`.
+/// Nothing in here deletes footage except `remove(_:from:)` (which `prepare()` finishes if need be), `discard(_:)` and
+/// `removeDeleted()`.
 /// A directory that cannot be read is an error, never an empty one: what is in it is unknown, so it must not be treated as
 /// finished.
 public struct ProtectedClipStore: Sendable {
@@ -104,6 +105,13 @@ public struct ProtectedClipStore: Sendable {
         var saved: [String]?
         /// Whether `files` is the full list. Not in manifests written by older versions, which did not know.
         var sealed: Bool?
+        /// Whether the user has tried to delete the clip. Not in manifests written by older versions.
+        var undeleted: Bool?
+
+        /// The segments it does not know the fate of.
+        var unsettled: Set<String> {
+            Set(files).union(pending ?? []).union(awaited ?? []).subtracting(missing ?? []).subtracting(saved ?? [])
+        }
     }
 
     private enum Record {
@@ -126,6 +134,8 @@ public struct ProtectedClipStore: Sendable {
 
     public let directory: URL
     let fileSystem: ClipFileSystem
+    /// Names of segments the user has deleted. They are no footage, wherever their files are: no clip has them.
+    var deleted: Set<String> = []
 
     public init(directory: URL, fileSystem: ClipFileSystem = .live) {
         self.directory = directory
@@ -220,7 +230,7 @@ public struct ProtectedClipStore: Sendable {
     public func add(_ files: [URL], to clip: ProtectedClip) -> ProtectResult {
         var clip = clip
         // Something the caller does not know was there before the new files.
-        clip.adopt(((try? videoFiles(in: clip.directory)) ?? []).map(\.lastPathComponent))
+        clip.adopt(((try? segments(in: clip.directory)) ?? []).map(\.lastPathComponent))
         for file in files { clip.expect(file.lastPathComponent) }
         guard clip.isWorthKeeping else { return ProtectResult(clip: dropped(clip), unmoved: [], isRecorded: true) }
         do {
@@ -267,9 +277,63 @@ public struct ProtectedClipStore: Sendable {
         try fileManager.removeItem(at: clip.directory)
     }
 
+    /// Deletes what the user had deleted, but an earlier version moved into a clip all the same. The clip's manifest says
+    /// first that it is missing. What does not work now can be tried again.
+    func removeDeleted() {
+        guard !deleted.isEmpty else { return }
+        for clipDirectory in (try? clipDirectories().readable) ?? [] {
+            try? removeDeleted(from: clipDirectory)
+        }
+    }
+
+    /// The deleted segments whose files are still in the store, or that a manifest does not list as missing yet. All of them
+    /// if that cannot be told right now.
+    func deletedInUse() -> Set<String> {
+        do {
+            let directories = try clipDirectories()
+            guard directories.unreadable.isEmpty else { return deleted }
+            return try directories.readable.reduce(into: Set<String>()) { names, clipDirectory in
+                names.formUnion(try fileSystem.contents(clipDirectory).map(\.lastPathComponent))
+                names.formUnion(try readManifest(in: clipDirectory).manifest?.unsettled ?? [])
+            }.intersection(deleted)
+        } catch {
+            return deleted
+        }
+    }
+
+    /// Makes the manifest say the same as `clip`.
+    func write(_ clip: ProtectedClip) throws {
+        let manifest = Manifest(
+            trigger: clip.trigger, startDate: clip.startDate, location: clip.location, files: clip.expectedFiles,
+            ordered: clip.hasKnownOrder, pending: clip.pendingFiles, awaited: clip.awaitedFiles, missing: clip.missingFiles,
+            saved: clip.savedFiles, sealed: clip.isSealed, undeleted: clip.isUndeleted
+        )
+        try fileSystem.write(
+            JSONEncoder().encode(manifest), clip.directory.appendingPathComponent(Self.manifestName)
+        )
+    }
+
     // MARK: - Private
 
     private var fileManager: FileManager { .default }
+
+    /// The video files of a clip, in recording order as far as that can be told.
+    private func segments(in clipDirectory: URL) throws -> [URL] {
+        try videoFiles(in: clipDirectory).filter { !deleted.contains($0.lastPathComponent) }
+    }
+
+    private func removeDeleted(from clipDirectory: URL) throws {
+        let record = try readManifest(in: clipDirectory)
+        if let manifest = record.manifest, !manifest.unsettled.isDisjoint(with: deleted),
+           var clip = try load(clipDirectory, record) {
+            for name in clip.expectedFiles where deleted.contains(name) { clip.miss(name) }
+            try? write(clip)
+        }
+        let files = try fileSystem.contents(clipDirectory).filter { deleted.contains($0.lastPathComponent) }
+        guard !files.isEmpty else { return }
+        for file in files { try? fileSystem.remove(file) }
+        try removeLeftovers(in: clipDirectory)
+    }
 
     /// Returns the files that could not be moved, but may be another time.
     private func move(_ files: [URL], into clip: inout ProtectedClip) -> [URL] {
@@ -295,7 +359,7 @@ public struct ProtectedClipStore: Sendable {
     /// The clip with what is in its directory now. If that cannot be read, what was moved there is still known.
     private func refreshed(_ clip: ProtectedClip, arrived: [URL] = []) -> ProtectedClip {
         var clip = clip
-        clip.update(found: (try? videoFiles(in: clip.directory)) ?? clip.files + arrived)
+        clip.update(found: (try? segments(in: clip.directory)) ?? clip.files + arrived)
         return clip
     }
 
@@ -311,17 +375,6 @@ public struct ProtectedClipStore: Sendable {
         return clip
     }
 
-    private func write(_ clip: ProtectedClip) throws {
-        let manifest = Manifest(
-            trigger: clip.trigger, startDate: clip.startDate, location: clip.location, files: clip.expectedFiles,
-            ordered: clip.hasKnownOrder, pending: clip.pendingFiles, awaited: clip.awaitedFiles, missing: clip.missingFiles,
-            saved: clip.savedFiles, sealed: clip.isSealed
-        )
-        try fileSystem.write(
-            JSONEncoder().encode(manifest), clip.directory.appendingPathComponent(Self.manifestName)
-        )
-    }
-
     /// Throws if it cannot be read right now, or if nobody can tell whether there is one.
     private func readManifest(in clipDirectory: URL) throws -> Record {
         guard let data = try fileSystem.readIfPresent(clipDirectory.appendingPathComponent(Self.manifestName)) else {
@@ -334,7 +387,7 @@ public struct ProtectedClipStore: Sendable {
     /// `nil` if there is no footage in the directory, none is expected and none is missing; throws if that cannot be told.
     private func load(_ clipDirectory: URL, _ record: Record) throws -> ProtectedClip? {
         let manifest = record.manifest
-        let found = inRecordingOrder(try videoFiles(in: clipDirectory))
+        let found = inRecordingOrder(try segments(in: clipDirectory))
         let name = clipDirectory.lastPathComponent
         var clip = ProtectedClip(
             id: name,
@@ -349,7 +402,8 @@ public struct ProtectedClipStore: Sendable {
             awaitedFiles: manifest?.awaited ?? manifest?.pending ?? [],
             missingFiles: manifest?.missing ?? [],
             savedFiles: manifest?.saved ?? [],
-            isSealed: manifest?.sealed ?? false
+            isSealed: manifest?.sealed ?? false,
+            isUndeleted: manifest?.undeleted ?? false
         )
         clip.update(found: found.files)
         // The manifest comes before the first segment. If it is damaged, there may be some in the loop's directory.

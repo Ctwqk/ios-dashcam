@@ -4,7 +4,8 @@ import Foundation
 ///
 /// The clips themselves are on disk (`ProtectedClipStore`), so everything here can be rebuilt after a relaunch.
 /// Collision and manual clips are saved without asking, if they are complete. A clip that lacks segments would look like a
-/// whole one in Photos, so that waits until the user chooses to save or discard it, and so does recovered footage.
+/// whole one in Photos, so that waits until the user chooses to save or discard it, and so does recovered footage. So does
+/// any clip the user has tried to delete: that it failed is no reason to save it.
 public struct ExportQueue: Equatable, Sendable {
     public enum Failure: Equatable, Sendable {
         /// Worth trying again on its own (no space for the merge, Photos busy ...).
@@ -26,6 +27,7 @@ public struct ExportQueue: Equatable, Sendable {
     private var backoff: RetryBackoff
     private var open: Set<String> = []
     private var retrying: Set<String> = []
+    private var unverified: Set<String> = []
     private var approved: Set<String> = []
     private var finished: Set<String> = []
     private var attempts: [String: Attempt] = [:]
@@ -37,10 +39,14 @@ public struct ExportQueue: Equatable, Sendable {
     // MARK: - Contents
 
     /// Replaces the list with what is on disk now. Those in `retrying` are not as they should be: `next(now:)` offers them,
-    /// to be put in order instead of saved, whether or not the user has been asked about them.
-    public mutating func update(_ clips: [ProtectedClip], retrying: Set<String> = []) {
+    /// to be put in order instead of saved, whether or not the user has been asked about them. Those in `unverified` may have
+    /// files in them that must not be saved, so they are kept back.
+    public mutating func update(
+        _ clips: [ProtectedClip], retrying: Set<String> = [], unverified: Set<String> = []
+    ) {
         self.clips = clips
         self.retrying = retrying
+        self.unverified = unverified
         let ids = Set(clips.map(\.id))
         open.formIntersection(ids)
         approved.formIntersection(ids)
@@ -58,11 +64,15 @@ public struct ExportQueue: Equatable, Sendable {
     /// The user wants what there is of the incomplete clips in Photos.
     public mutating func approveIncomplete() { approve(incomplete) }
 
+    /// The user wants the complete clips in Photos that could not be deleted.
+    public mutating func approveUndeleted() { approve(undeleted) }
+
     /// A clip of which nothing is here stays where it is: it would wait to be saved forever.
     private mutating func approve(_ clips: [ProtectedClip]) {
         for clip in clips where hasFootage(clip) {
             approved.insert(clip.id)
             attempts[clip.id] = nil
+            if let index = self.clips.firstIndex(where: { $0.id == clip.id }) { self.clips[index].isUndeleted = false }
         }
     }
 
@@ -80,9 +90,11 @@ public struct ExportQueue: Equatable, Sendable {
 
     /// Collision and manual clips that lack segments, or may lack some, and the user has not decided about. Also footage
     /// from an earlier session of which nothing is left.
-    public var incomplete: [ProtectedClip] {
-        clips.filter { !isFinished($0) && !isUnreadable($0) && needsApproval($0) && !isRecovered($0) }
-    }
+    public var incomplete: [ProtectedClip] { undecided.filter { !$0.isComplete || !hasFootage($0) } }
+
+    /// Collision and manual clips that lack nothing, but that the user wanted to delete. That failed, and the user has not
+    /// decided about them again.
+    public var undeleted: [ProtectedClip] { undecided.filter { $0.isComplete && hasFootage($0) } }
 
     /// Those of the incomplete clips of which there is something to save.
     public var savableIncomplete: [ProtectedClip] { incomplete.filter(hasFootage) }
@@ -159,8 +171,13 @@ public struct ExportQueue: Equatable, Sendable {
     private var candidates: [ProtectedClip] {
         clips.filter {
             guard !isFinished($0), !isUnreadable($0), !open.contains($0.id) else { return false }
-            return retrying.contains($0.id) || (!$0.files.isEmpty && !needsApproval($0))
+            if retrying.contains($0.id) { return true }
+            return !$0.files.isEmpty && !needsApproval($0) && !unverified.contains($0.id)
         }
+    }
+
+    private var undecided: [ProtectedClip] {
+        clips.filter { !isFinished($0) && !isUnreadable($0) && needsApproval($0) && !isRecovered($0) }
     }
 
     private func isFinished(_ clip: ProtectedClip) -> Bool { finished.contains(clip.id) }
@@ -170,6 +187,8 @@ public struct ExportQueue: Equatable, Sendable {
     /// no reason to offer the user a clip without either.
     private func hasFootage(_ clip: ProtectedClip) -> Bool { !clip.files.isEmpty || !clip.pendingFiles.isEmpty }
     private func needsApproval(_ clip: ProtectedClip) -> Bool {
+        // Whatever was said about saving the clip before is void.
+        if clip.isUndeleted { return true }
         guard !approved.contains(clip.id) || !hasFootage(clip) else { return false }
         if clip.trigger == .recovered { return true }
         return !clip.isComplete && !open.contains(clip.id) && !retrying.contains(clip.id)
