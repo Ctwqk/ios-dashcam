@@ -52,9 +52,11 @@ class FootageTestCase: XCTestCase {
     }
 
     /// A new value finds everything on disk, as after a relaunch.
-    func makeFootage(backoff: RetryBackoff = RetryBackoff(base: 30, cap: 1800)) -> ProtectedFootage {
+    func makeFootage(
+        backoff: RetryBackoff = RetryBackoff(base: 30, cap: 1800), now: TimeInterval = 0
+    ) -> ProtectedFootage {
         let store = ProtectedClipStore(directory: protected, fileSystem: makeFileSystem())
-        return ProtectedFootage(store: store, backoff: backoff, incompleteMessage: "incomplete")
+        return ProtectedFootage(store: store, backoff: backoff, incompleteMessage: "incomplete", now: time(now))
     }
 
     func makeFileSystem() -> ClipFileSystem {
@@ -170,9 +172,30 @@ class FootageTestCase: XCTestCase {
 
     /// For the next round.
     func cleanUp() throws {
-        (faults.isDiskFull, faults.undeletable) = (false, [])
+        (faults.isDiskFull, faults.writesUntilFull, faults.undeletable) = (false, .max, [])
         for name in try contents(of: root) { try FileManager.default.removeItem(at: root.appendingPathComponent(name)) }
         try FileManager.default.createDirectory(at: loop, withIntermediateDirectories: true)
+    }
+
+    /// What keeps the directory of a clip from being removed.
+    enum Obstacle: CaseIterable { case hiddenFile, permission }
+
+    func block(_ directory: URL, _ obstacle: Obstacle) throws {
+        switch obstacle {
+        case .hiddenFile: try Data().write(to: directory.appendingPathComponent(".hidden"))
+        case .permission: try setPermissions(0o555)
+        }
+    }
+
+    func unblock(_ directory: URL, _ obstacle: Obstacle) throws {
+        switch obstacle {
+        case .hiddenFile: try FileManager.default.removeItem(at: directory.appendingPathComponent(".hidden"))
+        case .permission: try setPermissions(0o755)
+        }
+    }
+
+    private func setPermissions(_ permissions: Int) throws {
+        try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: protected.path)
     }
 
     func assertNothingIsLetGo(

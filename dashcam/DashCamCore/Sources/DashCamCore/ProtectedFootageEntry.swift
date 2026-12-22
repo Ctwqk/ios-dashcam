@@ -120,6 +120,15 @@ extension ProtectedFootage {
             }, backoff, now: now)
         }
 
+        /// No more footage is being added.
+        mutating func close() { (isOpen, clip.isSealed) = (false, true) }
+
+        /// What became of an attempt to bring the clip's directory in line with this.
+        mutating func update(_ result: ProtectedClipStore.ProtectResult) {
+            (clip, backlog, isRecorded) = (result.clip, result.unmoved, result.isRecorded)
+            if isRecorded { isNoted = true }
+        }
+
         mutating func add(_ parts: [ClipPart]) {
             for part in parts {
                 recordings.removeAll { $0.lastPathComponent == part.filename }
@@ -207,9 +216,11 @@ extension ProtectedFootage.Entry {
         )
     }
 
-    /// One of which only the directory is left. Its manifest may still come back.
-    init(vacant clip: ProtectedClip) {
+    /// One of which only the directory is left. Its manifest may still come back. The store has just tried in vain to remove the
+    /// directory, so the next attempt has to wait like after any other failure.
+    init(vacant clip: ProtectedClip, _ backoff: RetryBackoff, now: Date) {
         self.init(found: clip, isManifestLost: true)
         isUnfinished = true
+        cleanup.failed(backoff, now: now)
     }
 }

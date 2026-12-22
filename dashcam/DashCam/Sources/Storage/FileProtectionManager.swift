@@ -93,7 +93,8 @@ final class FileProtectionManager: ObservableObject {
         self.footage = ProtectedFootage(
             store: ProtectedClipStore(directory: directory, fileSystem: fileSystem),
             backoff: backoff,
-            incompleteMessage: NSLocalizedString("error.segmentsNotProtected", comment: "")
+            incompleteMessage: NSLocalizedString("error.segmentsNotProtected", comment: ""),
+            now: now()
         )
 
         // Only merged copies are ever written there; their segments are still in the store.

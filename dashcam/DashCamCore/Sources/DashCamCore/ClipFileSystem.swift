@@ -54,4 +54,22 @@ public struct ClipFileSystem: Sendable {
         }) else { return nil }
         return try read(file)
     }
+
+    /// `rmdir` refuses a directory that is not empty after all. Throws unless it is certainly gone.
+    func removeDirectory(_ clipDirectory: URL) throws {
+        guard rmdir(clipDirectory.path) != 0, errno != ENOENT else { return }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
+    func removeIfPresent(_ file: URL) throws {
+        do { try remove(file) } catch { if try exists(file) { throw error } }
+    }
+
+    /// Throws if that cannot be told, say, for lack of permission. `FileManager` does not always tell that from a missing file.
+    func exists(_ file: URL) throws -> Bool {
+        var info = stat()
+        guard lstat(file.path, &info) != 0 else { return true }
+        guard errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return false
+    }
 }

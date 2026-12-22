@@ -6,8 +6,6 @@ import XCTest
 final class UnfinishedCleanupTests: FootageTestCase {
     // MARK: - After a relaunch
 
-    /// What keeps the directory from being removed.
-    private enum Obstacle: CaseIterable { case hiddenFile, permission }
     private enum End: CaseIterable { case repaired, removed, retried, discarded }
 
     /// Nothing is left of the clip but its directory.
@@ -26,7 +24,7 @@ final class UnfinishedCleanupTests: FootageTestCase {
 
                 faults.isDiskFull = isDiskFull
                 for now in [10.0, 20] {
-                    footage = makeFootage()
+                    footage = makeFootage(now: now)
                     try footage.recoverSegments(from: loop, now: time(now))
                     try assertNothingIsLetGo(&footage, files[2], deleted: [files[1]], now: now)
                     XCTAssertEqual([footage.incompleteClips, footage.savableIncompleteClips], [1, 0], "the user can delete it")
@@ -76,24 +74,6 @@ final class UnfinishedCleanupTests: FootageTestCase {
         XCTAssertEqual(try tombstones.names(), [], "no manifest can name it any more")
     }
 
-    private func block(_ directory: URL, _ obstacle: Obstacle) throws {
-        switch obstacle {
-        case .hiddenFile: try Data().write(to: directory.appendingPathComponent(".hidden"))
-        case .permission: try setPermissions(0o555)
-        }
-    }
-
-    private func unblock(_ directory: URL, _ obstacle: Obstacle) throws {
-        switch obstacle {
-        case .hiddenFile: try FileManager.default.removeItem(at: directory.appendingPathComponent(".hidden"))
-        case .permission: try setPermissions(0o755)
-        }
-    }
-
-    private func setPermissions(_ permissions: Int) throws {
-        try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: protected.path)
-    }
-
     /// There is something in the directory after all, so it is a clip like any other without a manifest.
     func testFootageThatTurnsUpInAnEmptyDirectoryIsForTheUserToDecideAbout() throws {
         let files = try writeSegments(2)
@@ -117,7 +97,7 @@ final class UnfinishedCleanupTests: FootageTestCase {
 
     /// What a manifest says is not lost just because the directory cannot be removed.
     func testAClipThatIsOverStaysOverAlthoughItsDirectoryCannotBeRemoved() throws {
-        for (obstacle, isDiskFull) in [(Obstacle.hiddenFile, false), (.hiddenFile, true), (.permission, false)] {
+        for (obstacle, isDiskFull) in Obstacle.allCases.flatMap({ [($0, false), ($0, true)] }) {
             let files = try writeSegments(2)
             var footage = makeFootage()
             let id = try XCTUnwrap(protect([files[0]], in: &footage))

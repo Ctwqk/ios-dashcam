@@ -42,14 +42,14 @@ public struct ProtectedFootage: Sendable {
     private var accessRetry = AccessRetry()
 
     /// `incompleteMessage` is the `waitingReason` of a clip with segments that could not be moved so far.
-    public init(store: ProtectedClipStore, backoff: RetryBackoff, incompleteMessage: String) {
+    public init(store: ProtectedClipStore, backoff: RetryBackoff, incompleteMessage: String, now: Date) {
         self.store = store
         self.backoff = backoff
         self.incompleteMessage = incompleteMessage
         self.queue = ExportQueue(backoff: backoff)
         // Never clear the store itself: what an earlier session left in it is footage that is not in Photos yet.
         store.prepare()
-        reload()
+        reload(now: now)
     }
 
     // MARK: - State
@@ -142,8 +142,7 @@ public struct ProtectedFootage: Sendable {
     /// No more footage is being added, except what the clip is waiting for. It is saved if nothing is missing.
     public mutating func release(_ id: String, now: Date) {
         guard entries[id]?.isOpen == true else { return }
-        entries[id]?.isOpen = false
-        entries[id]?.clip.isSealed = true
+        entries[id]?.close()
         queue.release(id)
         archive(id, now: now)
     }
@@ -227,8 +226,10 @@ public struct ProtectedFootage: Sendable {
         let removal = Result {
             try store.remove(files, from: current, accepting: clip.missingFiles, isGuessed: isGuessed, isTooEarly: isTooEarly)
         }
-        entries[clip.id]?.settle(removal, backoff, now: now)
-        reload()
+        // No access to `self` in the arguments of what changes an entry: that would overlap.
+        let delay = backoff
+        entries[clip.id]?.settle(removal, delay, now: now)
+        reload(now: now)
         recoverLeftovers(now: now)
         try removal.get()
     }
@@ -240,7 +241,7 @@ public struct ProtectedFootage: Sendable {
         } else {
             queue.failed(clip.id, failure, message: message, now: now)
         }
-        reload()
+        reload(now: now)
     }
 
     // MARK: - Discarding (only on the user's request)
@@ -277,11 +278,8 @@ public struct ProtectedFootage: Sendable {
     private mutating func archive(_ id: String, now: Date) {
         guard let entry = entries[id] else { return }
         let result = store.add(entry.backlog, to: entry.clip)
-        entries[id]?.clip = result.clip
-        entries[id]?.backlog = result.unmoved
-        entries[id]?.isRecorded = result.isRecorded
-        if result.isRecorded { entries[id]?.isNoted = true }
-        reload()
+        entries[id]?.update(result)
+        reload(now: now)
         if entries[id]?.isRetrying == true {
             queue.failed(id, .retryable, message: incompleteMessage, now: now)
         } else {
@@ -307,7 +305,7 @@ public struct ProtectedFootage: Sendable {
 
     /// If a manifest is back that could not be used so far, its clip gets the segments it names.
     private mutating func takeOverManifests(now: Date) {
-        if entries.values.contains(where: \.isGuessed) { reload() }
+        if entries.values.contains(where: \.isGuessed) { reload(now: now) }
         // This is no attempt to read what could not be read.
         if isResolvable { resolve(now: now, isRetry: false) }
     }
@@ -327,15 +325,16 @@ public struct ProtectedFootage: Sendable {
         let waiting = isRequested ? [] : Set(entries.filter { $0.value.isWaiting(at: now) }.keys)
         _ = try? store.adoptLooseFiles()
         let isListRead = leftoverDirectory.map { (try? readDeleted(for: $0)) != nil } ?? false
-        store.removeDeleted(except: waiting)
-        for id in entries.keys where !waiting.contains(id) { entries[id]?.finish(in: store, backoff, now: now) }
-        leftovers.removeAll { store.deleted.contains($0.lastPathComponent) }
-        reload()
+        let (clips, delay) = (store, backoff)
+        clips.removeDeleted(except: waiting)
+        for id in entries.keys where !waiting.contains(id) { entries[id]?.finish(in: clips, delay, now: now) }
+        leftovers.removeAll { clips.deleted.contains($0.lastPathComponent) }
+        reload(now: now)
         if let directory = leftoverDirectory, isListRead {
             // One by one, because archiving reads the clips again: one that could not be read before may turn up only then.
             // As long as it cannot be read, it stays unresolved.
             while let id = entries.filter({ $0.value.isUnresolved && isReadable($0.key) }).keys.min(),
-                  let elsewhere = entries[id]?.resolve(in: directory, deleted: store.deleted) {
+                  let elsewhere = entries[id]?.resolve(in: directory, deleted: clips.deleted) {
                 guard !elsewhere.isEmpty else { continue }
                 leftovers.removeAll { elsewhere.contains($0.lastPathComponent) }
                 archive(id, now: now)
@@ -344,7 +343,7 @@ public struct ProtectedFootage: Sendable {
         if !isInaccessible {
             accessRetry = AccessRetry()
         } else if isRetry || accessRetry.date == nil {
-            accessRetry.failed(backoff, now: now)
+            accessRetry.failed(delay, now: now)
         }
         updateQueue()
         recoverLeftovers(now: now)
@@ -400,7 +399,8 @@ public struct ProtectedFootage: Sendable {
     /// relaunch, either. A damaged manifest is left alone: it may be all that names some segments.
     private mutating func note(_ id: String) {
         guard let entry = entries[id], !entry.isNoted, !entry.isManifestLost else { return }
-        entries[id]?.isNoted = (try? store.write(entry.clip)) != nil
+        let isNoted = (try? store.write(entry.clip)) != nil
+        entries[id]?.isNoted = isNoted
     }
 
     /// The names of what a writer is still working on are on disk before anything of the clip goes. Afterwards nothing
@@ -441,7 +441,7 @@ public struct ProtectedFootage: Sendable {
                 firstError = firstError ?? error
             }
         }
-        reload()
+        reload(now: now)
         recoverLeftovers(now: now)
         if let firstError { throw firstError }
     }
@@ -454,8 +454,9 @@ public struct ProtectedFootage: Sendable {
 
     /// Reads the clips from disk again. One that cannot be read right now is not gone: it stays as it was known last, but
     /// without what the user has deleted.
-    private mutating func reload() {
-        for id in entries.keys { entries[id]?.delete(store.deleted) }
+    private mutating func reload(now: Date) {
+        let (deleted, delay) = (store.deleted, backoff)
+        for id in entries.keys { entries[id]?.delete(deleted) }
         if let listing = try? store.list() {
             isStoreUnreadable = false
             unreadable = Set(listing.unreadable)
@@ -471,13 +472,13 @@ public struct ProtectedFootage: Sendable {
                 let known = entries[id]
                 entries[id]?.update(found: found[id], isManifestLost: listing.unrecorded.contains(id))
                 // What was saved, or what the user said, was only about what there was without the manifest.
-                if let known, entries[id]?.hasMore(than: known, except: store.deleted) == true { queue.reopen(id) }
+                if let known, entries[id]?.hasMore(than: known, except: deleted) == true { queue.reopen(id) }
                 if found[id] == nil, entries[id]?.isOver(in: listing) == true { entries[id] = nil }
             }
             for clip in listing.clips where entries[clip.id] == nil {
                 entries[clip.id] = Entry(found: clip, isManifestLost: listing.unrecorded.contains(clip.id))
             }
-            for clip in listing.vacant where entries[clip.id] == nil { entries[clip.id] = Entry(vacant: clip) }
+            for clip in listing.vacant where entries[clip.id] == nil { entries[clip.id] = Entry(vacant: clip, delay, now: now) }
         } else {
             isStoreUnreadable = true
         }

@@ -227,6 +227,8 @@ final class LateWriterTests: XCTestCase {
 extension LateWriterTests {
     private final class Faults: @unchecked Sendable {
         var isDiskFull = false
+        /// The disk is full after this many manifests.
+        var writesUntilFull = Int.max
         /// The clips whose manifests cannot be deleted at the moment.
         var stuck: Set<String> = []
         /// What time it is.
@@ -258,13 +260,15 @@ extension LateWriterTests {
 
     @MainActor
     private func launch(
-        _ directories: FootageDirectories, _ faults: Faults, save: @escaping (String) throws -> Void = { _ in }
+        _ directories: FootageDirectories, _ faults: Faults, isRecovering: Bool = true,
+        save: @escaping (String) throws -> Void = { _ in }
     ) -> FileProtectionManager {
         let protection = FileProtectionManager(
             directory: directories.protected, exportDirectory: directories.exports,
             fileSystem: ClipFileSystem(
                 write: { data, file in
-                    if faults.isDiskFull { throw CocoaError(.fileWriteOutOfSpace) }
+                    if faults.isDiskFull || faults.writesUntilFull == 0 { throw CocoaError(.fileWriteOutOfSpace) }
+                    faults.writesUntilFull -= 1
                     try ClipFileSystem.live.write(data, file)
                 },
                 remove: { file in
@@ -277,7 +281,7 @@ extension LateWriterTests {
             ),
             now: { faults.now }, inspect: { _ in true }, saveToPhotos: { file, _, _ in try save(file.lastPathComponent) }
         )
-        protection.recoverSegments(from: directories.segments)
+        if isRecovering { protection.recoverSegments(from: directories.segments) }
         return protection
     }
 
@@ -347,6 +351,67 @@ extension LateWriterTests {
                 }
                 XCTAssertTrue(protection.isIdle)
             }
+        }
+    }
+
+    private func setPermissions(_ permissions: Int, _ directories: FootageDirectories) throws {
+        try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: directories.protected.path)
+    }
+
+    /// There is just enough space to write down that a whole clip is saved, and its directory cannot be removed.
+    @MainActor
+    func testASavedClipIsOverAfterARelaunchWhateverBecomesOfItsDirectory() async throws {
+        for isHidden in [true, false] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let faults = Faults()
+            let files = ["a.mov", "b.mov"].map(directories.segments.appendingPathComponent)
+            for file in files { try Data([1]).write(to: file) }
+            let metadata = ClipMetadata(trigger: .collision, startDate: faults.now, segmentCount: 1, duration: 1)
+            let directory = directories.protected.appendingPathComponent(metadata.directoryName())
+            var protection = launch(directories, faults, isRecovering: false) { _ in
+                faults.writesUntilFull = 1
+                if isHidden { try Data().write(to: directory.appendingPathComponent(".hidden")) }
+                if !isHidden { try self.setPermissions(0o555, directories) }
+            }
+            XCTAssertNotNil(protection.protect([.file(files[0])], metadata: metadata, location: nil, isOpen: false))
+            protection.exportPending()
+            await waitUntil { protection.savedCount == 1 && !protection.status.isExporting }
+            for isFull in [true, false] {
+                faults.writesUntilFull = isFull ? 0 : .max
+                if !isFull { try setPermissions(0o755, directories) }
+                protection = launch(directories, faults)
+                XCTAssertEqual([protection.status.recoveredSegments, protection.status.incompleteClips], [1, 0])
+                XCTAssertEqual(FileManager.default.fileExists(atPath: directory.path), isFull || isHidden)
+            }
+            XCTAssertEqual(protection.status, FootageStatus(recoveredSegments: 1))
+            XCTAssertTrue(protection.isIdle)
+        }
+    }
+
+    /// Nothing but an empty directory is left when the app is launched, or only a deleted segment in it.
+    @MainActor
+    func testADirectoryThatCannotBeRemovedAtLaunchHasToWaitLikeAnyOther() async throws {
+        for (isEmpty, end) in [true, false].flatMap({ isEmpty in ([nil] + End.allCases).map { (isEmpty, $0) } }) {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let clip = try makeClip(in: directories, isManifestLost: true)
+            let faults = Faults()
+            for name in clip.names.prefix(isEmpty ? 2 : 1) {
+                try FileManager.default.removeItem(at: clip.directory.appendingPathComponent(name))
+            }
+            XCTAssertEqual(try protectedNames(directories), isEmpty ? [] : [clip.names[1]])
+            if end != nil { try setPermissions(0o555, directories) }
+            let protection = launch(directories, faults, isRecovering: !isEmpty)
+            try setPermissions(0o755, directories)
+            faults.now += end == nil ? 0 : 1
+            if isEmpty { protection.recoverSegments(from: directories.segments) }
+            if let end {
+                try await assertNothingIsLetGo(protection, clip, directories)
+                try await check(end, protection, clip, directories, faults)
+            }
+            XCTAssertEqual(protection.status.recoveredSegments, end == .repaired ? 0 : 1)
+            XCTAssertTrue(protection.isIdle)
         }
     }
 

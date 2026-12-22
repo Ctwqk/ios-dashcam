@@ -137,7 +137,9 @@ in the loop's directory stay where they are, too, until there is a manifest agai
 cannot be looked at, or cleared, proves nothing. Both are tried again with a growing delay. Each clip has its own: nothing
 that happens to another one, or to the list, makes it due sooner, only *Retry* does, because its manifest may just be out of
 reach for a while. If that is back, it is used at once. After a relaunch, an empty directory that cannot be removed still
-counts as such a clip. You can delete it, too.
+counts as such a clip, and the attempt at launch is the first one that its delay counts from. You can delete it, too. A
+manifest that says that all is saved is never deleted before its directory is gone: it is only moved out of it for that
+moment, and back if the directory stays, which works on a full disk as well.
 
 **Nothing of an earlier session is saved before it is in order.** That takes the list of deleted segments and the clip's
 directory: deleted segments are removed from the clip, and it gets those its manifest names. While the list cannot be read,
