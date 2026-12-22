@@ -21,10 +21,12 @@ public struct LoopBuffer: Equatable, Sendable {
         segments.compactMap(\.duration).reduce(0, +)
     }
 
-    /// Appends the newest segment and evicts the oldest ones beyond the limit.
+    /// Adds a finished segment and evicts the oldest ones beyond the limit. It is the newest one, unless finishing it took
+    /// so long that later ones came first; then it goes to its place among them.
     @discardableResult
     public mutating func append(_ segment: Segment) -> [Segment] {
-        segments.append(segment)
+        let index = segments.lastIndex { $0.startTime <= segment.startTime }.map { $0 + 1 } ?? 0
+        segments.insert(segment, at: index)
         return evictOverflow()
     }
 

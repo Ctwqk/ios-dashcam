@@ -74,6 +74,37 @@ final class ExportQueueTests: XCTestCase {
         XCTAssertEqual(queue.next(now: now)?.id, "r")
     }
 
+    func testAnIncompleteClipWaitsForTheUsersDecision() {
+        var lacking = clip("a")
+        lacking.missingFiles = ["seg_gone.mov"]
+        var queue = makeQueue([lacking, clip("b")])
+        XCTAssertEqual(queue.incomplete.map(\.id), ["a"])
+        XCTAssertEqual(queue.waiting.map(\.id), ["b"])
+        XCTAssertEqual(queue.next(now: now)?.id, "b")
+        queue.retryNow()
+        queue.approveRecovered()
+        XCTAssertEqual(queue.next(now: now)?.id, "b", "only a decision about this one counts")
+
+        queue.approveIncomplete()
+        XCTAssertEqual(queue.next(now: now)?.id, "a")
+        queue.reopen("a")
+        XCTAssertEqual(queue.incomplete.map(\.id), ["a"])
+    }
+
+    func testAClipThatIsBeingPutInOrderNeedsNoDecision() {
+        var lacking = clip("a")
+        lacking.pendingFiles = ["seg_later.mov"]
+        var queue = makeQueue([])
+        queue.update([lacking], retrying: ["a"])
+        XCTAssertEqual(queue.waiting.map(\.id), ["a"])
+        XCTAssertEqual(queue.next(now: now)?.id, "a")
+        queue.update([lacking])
+        queue.hold("a")
+        XCTAssertTrue(queue.incomplete.isEmpty, "still open")
+        queue.release("a")
+        XCTAssertEqual(queue.incomplete.map(\.id), ["a"])
+    }
+
     func testAClipIsHeldBackWhileFootageIsStillBeingAdded() {
         var queue = makeQueue([clip("a")])
         queue.hold("a")

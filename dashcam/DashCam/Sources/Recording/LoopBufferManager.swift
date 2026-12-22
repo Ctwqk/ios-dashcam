@@ -3,6 +3,19 @@ import Combine
 import CoreLocation
 import DashCamCore
 
+/// What becomes of a segment. All events come on the main thread. Each segment that `started` gets one of the others
+/// later, however long that takes.
+enum SegmentEvent {
+    case started(Segment)
+    /// The file is complete.
+    case finished(Segment)
+    /// There is no file, although something was, or should have been, recorded. Also if the writer could not even be
+    /// created; then the segment never started.
+    case lost(Segment, Error)
+    /// It ended before the first frame. There is no file, and nothing is missing.
+    case empty(Segment)
+}
+
 /// Owns the on-disk side of the rolling buffer: it records which segment files exist,
 /// deletes the ones that fall off the loop, and moves them into protected storage on a save.
 ///
@@ -24,6 +37,23 @@ final class LoopBufferManager: ObservableObject {
     private let directory: URL
     private let storagePolicy: StoragePolicy
     private let fileManager = FileManager.default
+
+    /// Segments that are being recorded or finished.
+    private var unfinished: [Segment] = []
+    /// Where the footage in the loop has gaps because a writer failed; one segment for each gap.
+    private var lost: [Segment] = []
+    /// Set from the failure of a writer until the next one starts: nothing is being recorded.
+    private var gap: Segment?
+    private var newestFinished = Date.distantPast
+    /// Unfinished segments the user has discarded, by file name.
+    private var unwanted: Set<String> = []
+
+    /// The clips that unfinished segments belong to, by file name. The clip may have ended long before the segment comes.
+    private struct Claim {
+        let clip: String
+        let protection: FileProtectionManager
+    }
+    private var claims: [String: Claim] = [:]
 
     /// The clip that is being put together. While there is one, segments do not stay in the loop.
     private struct OpenClip {
@@ -55,14 +85,55 @@ final class LoopBufferManager: ObservableObject {
 
     func updateMaxSegments(_ max: Int) {
         configuredMaxSegments = max
-        delete(buffer.setMaxSegments(max))
+        evict(buffer.setMaxSegments(max))
         publish()
     }
 
-    func addSegment(_ segment: Segment) {
-        delete(buffer.append(segment))
-        moveToOpenClip()
+    func handle(_ event: SegmentEvent) {
+        switch event {
+        case .started(let segment):
+            gap = nil
+            unfinished.append(segment)
+        case .finished(let segment):
+            unfinished.removeAll { $0.id == segment.id }
+            addSegment(segment)
+        case .lost(let segment, _):
+            unfinished.removeAll { $0.id == segment.id }
+            loseSegment(segment)
+        case .empty(let segment):
+            unfinished.removeAll { $0.id == segment.id }
+            resolveClaim(on: segment, as: .empty(segment.filename))
+        }
+    }
+
+    private func addSegment(_ segment: Segment) {
+        guard unwanted.remove(segment.filename) == nil else { return delete([segment]) }
+        newestFinished = max(newestFinished, segment.startTime)
+        if let gap, gap.startTime < segment.startTime { self.gap = nil }
+        guard !resolveClaim(on: segment, as: .file(url(for: segment))) else { return }
+        evict(buffer.append(segment))
+        moveToOpenClip(through: segment.startTime)
         publish()
+    }
+
+    private func loseSegment(_ segment: Segment) {
+        // The failure of a writer may be reported only after the next one has started.
+        let isLatest = segment.startTime > newestFinished && !unfinished.contains { $0.startTime > segment.startTime }
+        if isLatest { gap = gap ?? segment }
+        guard !resolveClaim(on: segment, as: .lost(segment.filename)) else { return }
+        // While the disk is full, one writer after the other fails.
+        if let last = lost.last, last.startTime > newestFinished { return }
+        lost.append(segment)
+    }
+
+    /// Tells the clip that waits for the segment. Returns `false` if there is none (any more).
+    @discardableResult
+    private func resolveClaim(on segment: Segment, as part: ClipPart) -> Bool {
+        guard let claim = claims.removeValue(forKey: segment.filename),
+              claim.protection.add([part], to: claim.clip) else { return false }
+        // If the clip has ended already, this may be all it was waiting for.
+        claim.protection.exportPending()
+        return true
     }
 
     /// Shortens the loop when the disk is nearly full (and restores it when space frees up).
@@ -75,13 +146,16 @@ final class LoopBufferManager: ObservableObject {
         )
         guard allowed != buffer.maxSegments else { return }
         Log.storage.notice("adjusting loop to \(allowed) segments (free \(freeBytes) bytes)")
-        delete(buffer.setMaxSegments(allowed))
+        evict(buffer.setMaxSegments(allowed))
         publish()
     }
 
-    /// Delete all buffer segment files and clear the list.
+    /// Delete all buffer segment files and clear the list. Segments that are not finished yet are deleted when they are,
+    /// unless a clip is waiting for them.
     func discardAllSegments() {
         delete(buffer.removeAll())
+        lost.removeAll()
+        unwanted.formUnion(unfinished.map(\.filename).filter { claims[$0] == nil })
         publish()
     }
 
@@ -91,37 +165,56 @@ final class LoopBufferManager: ObservableObject {
     /// can delete it. Each segment added until `endClip` follows at once: it neither pushes an older one out of a
     /// full loop, nor can it be pushed out itself. The clip is not saved to Photos before it ends.
     ///
+    /// Segments that are still being recorded or finished belong to the clip from the beginning, and so do gaps in the
+    /// recording: the clip is only complete if nothing is missing.
+    ///
     /// If a clip is open already, the segments are going into that one, and this does nothing.
     ///
-    /// The files are renamed, not copied, so this is fast enough for the main thread and works on a full disk.
+    /// The files are renamed, not copied, so this is fast enough for the main thread and needs no space for them.
     func beginClip(_ trigger: ClipMetadata.Trigger, location: CLLocation?, in protection: FileProtectionManager) {
         guard openClip == nil else { return }
         openClip = OpenClip(trigger: trigger, location: location, protection: protection)
-        moveToOpenClip()
+        if let gap, !lost.contains(gap) { lost.append(gap) }
+        moveToOpenClip(through: .distantFuture)
         publish()
     }
 
     /// Closes the clip begun for `trigger` and lets it be saved. Returns its id, or `nil` if no such clip is open or
     /// there was no footage for it.
+    ///
+    /// Segments started until `date` belong to it. If one of them is not finished yet, it joins the clip whenever it is.
     @discardableResult
-    func endClip(_ trigger: ClipMetadata.Trigger) -> String? {
-        guard let clip = openClip, clip.trigger == trigger else { return nil }
-        openClip = nil
-        if let id = clip.id { clip.protection.release(id) }
-        return clip.id
+    func endClip(_ trigger: ClipMetadata.Trigger, through date: Date = .distantFuture) -> String? {
+        guard openClip?.trigger == trigger else { return nil }
+        moveToOpenClip(through: date)
+        defer { openClip = nil }
+        guard let clip = openClip, let id = clip.id else { return nil }
+        clip.protection.release(id)
+        return clip.protection.condition(of: id) == nil ? nil : id
     }
 
     // MARK: - Private
 
-    /// Hands all segments over to the open clip. Those whose files cannot be moved right now are its business as well:
-    /// `ProtectedFootage` keeps track of them, and the loop cannot delete what it does not know.
-    private func moveToOpenClip() {
+    /// Hands everything over to the open clip: the finished segments, and what is known about others started until `date`.
+    /// Files that cannot be moved right now are its business as well: `ProtectedFootage` keeps track of them, and the
+    /// loop cannot delete what it does not know.
+    private func moveToOpenClip(through date: Date) {
         guard let clip = openClip else { return }
-        let segments = buffer.removeAll().filter { fileManager.fileExists(atPath: url(for: $0).path) }
-        guard let metadata = ClipMetadata.make(trigger: clip.trigger, segments: segments) else { return }
-        openClip?.id = clip.protection.protect(
-            segments.map(url(for:)), metadata: metadata, location: clip.location, addingTo: clip.id
-        )
+        let awaited = unfinished.filter { $0.startTime <= date && claims[$0.filename] == nil }
+        let missing = lost.filter { $0.startTime <= date }
+        lost.removeAll { $0.startTime <= date }
+
+        var parts = buffer.removeAll().map { (segment: $0, part: ClipPart.file(url(for: $0))) }
+        parts += awaited.map { ($0, .awaited($0.filename)) }
+        parts += missing.map { ($0, .lost($0.filename)) }
+        parts.sort { $0.segment.startTime < $1.segment.startTime }
+        guard let metadata = ClipMetadata.make(trigger: clip.trigger, segments: parts.map(\.segment)) else { return }
+
+        if clip.id.map({ clip.protection.add(parts.map(\.part), to: $0) }) != true {
+            openClip?.id = clip.protection.protect(parts.map(\.part), metadata: metadata, location: clip.location, isOpen: true)
+        }
+        guard let id = openClip?.id else { return }
+        for segment in awaited { claims[segment.filename] = Claim(clip: id, protection: clip.protection) }
     }
 
     private func url(for segment: Segment) -> URL {
@@ -133,9 +226,20 @@ final class LoopBufferManager: ObservableObject {
         totalBufferDuration = buffer.totalDuration
     }
 
-    private func delete(_ evicted: [Segment]) {
+    /// Deletes what fell off the back of the loop. A gap before what is left is none any more, and nobody misses a segment
+    /// from that time whose writer is stuck.
+    private func evict(_ evicted: [Segment]) {
         guard !evicted.isEmpty else { return }
-        let urls = evicted.map(url(for:))
+        if let oldest = buffer.segments.first {
+            lost.removeAll { $0.startTime < oldest.startTime }
+            unfinished.removeAll { $0.startTime < oldest.startTime }
+        }
+        delete(evicted)
+    }
+
+    private func delete(_ segments: [Segment]) {
+        guard !segments.isEmpty else { return }
+        let urls = segments.map(url(for:))
         ioQueue.async { [fileManager] in
             for url in urls {
                 try? fileManager.removeItem(at: url)

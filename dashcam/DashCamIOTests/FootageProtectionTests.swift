@@ -23,7 +23,7 @@ final class FootageProtectionTests: XCTestCase {
         let clip = try XCTUnwrap(loop.endClip(.collision))
         loop.updateMaxSegments(1)
         loop.discardAllSegments()
-        XCTAssertFalse(protection.isIncomplete(clip))
+        XCTAssertEqual(protection.condition(of: clip), .complete)
         XCTAssertEqual(try protectedClips(directories).map(\.id), [clip])
         XCTAssertEqual(try protectedNames(directories), before + impact)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directories.segments.path), [])
@@ -110,10 +110,10 @@ final class FootageProtectionTests: XCTestCase {
         let impact = Segment()
         faults.unmovable = [impact.filename]
         try Data([1]).write(to: directories.segments.appendingPathComponent(impact.filename))
-        loop.addSegment(impact)
+        loop.handle(.finished(impact))
         let clip = try XCTUnwrap(loop.endClip(.collision))
 
-        XCTAssertTrue(protection.isIncomplete(clip))
+        XCTAssertEqual(protection.condition(of: clip), .retrying)
         protection.exportPending()
         protection.retryExports()
         XCTAssertFalse(protection.status.isExporting)
@@ -129,6 +129,159 @@ final class FootageProtectionTests: XCTestCase {
         protection.retryExports()
         await waitUntil { protection.status == FootageStatus(unreadableSegments: 2) }
         XCTAssertEqual(inspected, before + [impact.filename])
+    }
+
+    // MARK: - Writers that fail or get stuck
+
+    /// The segment with the impact, or the last one before a manual save, is lost: what there is stays protected, and is
+    /// neither saved nor reported as if it were everything.
+    @MainActor
+    func testAClipWhoseWriterFailedIsKeptAndSaysThatItIsIncomplete() async throws {
+        for trigger in [ClipMetadata.Trigger.collision, .manual] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            var saved = 0
+            let protection = FileProtectionManager(
+                directory: directories.protected, exportDirectory: directories.exports,
+                inspect: { _ in true }, saveToPhotos: { _, _, _ in saved += 1 }
+            )
+            let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments)
+            let before = try addSegments(1, to: loop, in: directories)
+            let last = Segment()
+            loop.handle(.started(last))
+            loop.beginClip(trigger, location: nil, in: protection)
+            loop.handle(.lost(last, CocoaError(.fileWriteOutOfSpace)))
+            let clip = try XCTUnwrap(loop.endClip(trigger))
+
+            XCTAssertEqual(protection.condition(of: clip), .incomplete)
+            protection.retryExports()
+            XCTAssertEqual(protection.status, FootageStatus(incompleteClips: 1))
+            XCTAssertEqual(try protectedNames(directories), before)
+            XCTAssertEqual(saved, 0)
+
+            var reports: [ExportReport] = []
+            protection.onExportFinished = { reports.append($0) }
+            protection.saveIncomplete()
+            await waitUntil { protection.status == FootageStatus() }
+            XCTAssertEqual(saved, 1)
+            XCTAssertEqual(reports.map(\.savedSegments), [1])
+            XCTAssertEqual(reports.map(\.isPartial), [true])
+        }
+    }
+
+    @MainActor
+    func testASegmentThatIsFinishedAfterTheTimeoutStillJoinsItsClip() async throws {
+        for trigger in [ClipMetadata.Trigger.collision, .manual] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let protection = makeProtection(directories) { _ in XCTFail("nothing here can be played") }
+            let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments)
+            let before = try addSegments(1, to: loop, in: directories)
+            let stuck = Segment()
+            loop.handle(.started(stuck))
+            loop.beginClip(trigger, location: nil, in: protection)
+            let next = Segment()
+            loop.handle(.started(next))
+            let clip = try XCTUnwrap(loop.endClip(trigger, through: stuck.startTime))
+            XCTAssertEqual(protection.condition(of: clip), .incomplete)
+            protection.exportPending()
+            XCTAssertEqual(protection.status, FootageStatus(incompleteClips: 1))
+
+            // Recording goes on, and there is another event before the stuck segment comes.
+            try finish(next, in: loop, directories)
+            loop.beginClip(.collision, location: nil, in: protection)
+            let other = try XCTUnwrap(loop.endClip(.collision))
+            XCTAssertNotEqual(other, clip)
+            XCTAssertEqual(protection.condition(of: other), .complete)
+            try finish(stuck, in: loop, directories)
+            XCTAssertEqual(protection.condition(of: clip), .complete)
+            XCTAssertEqual(try protectedClips(directories).first { $0.id == clip }?.files.map(\.lastPathComponent),
+                           before + [stuck.filename])
+            XCTAssertTrue(loop.segments.isEmpty)
+            // Both were tried without asking anybody.
+            await waitUntil { protection.status == FootageStatus(unreadableSegments: 3) }
+        }
+    }
+
+    @MainActor
+    func testAGapInTheLoopMakesAClipIncompleteUntilItLeavesTheLoop() throws {
+        let directories = try FootageDirectories()
+        defer { directories.remove() }
+        let protection = makeProtection(directories) { _ in }
+        let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments)
+        loop.updateMaxSegments(2)
+        let error = CocoaError(.fileWriteOutOfSpace)
+        _ = try addSegments(1, to: loop, in: directories)
+        for _ in 0..<3 { loop.handle(.lost(Segment(), error)) }
+        _ = try addSegments(1, to: loop, in: directories)
+        loop.beginClip(.collision, location: nil, in: protection)
+        let clip = try XCTUnwrap(loop.endClip(.collision))
+        XCTAssertEqual(protection.condition(of: clip), .incomplete)
+        XCTAssertEqual(try protectedClips(directories).first?.missingFiles.count, 1, "one gap")
+
+        loop.handle(.lost(Segment(), error))
+        loop.handle(.started(Segment()))
+        _ = try addSegments(3, to: loop, in: directories)
+        loop.beginClip(.manual, location: nil, in: protection)
+        XCTAssertEqual(protection.condition(of: try XCTUnwrap(loop.endClip(.manual))), .complete, "older than the loop")
+        // A writer fails, and none can be started before the impact, nor before the one after that.
+        _ = try addSegments(1, to: loop, in: directories)
+        loop.handle(.lost(Segment(), error))
+        loop.beginClip(.collision, location: nil, in: protection)
+        XCTAssertEqual(protection.condition(of: try XCTUnwrap(loop.endClip(.collision))), .incomplete)
+        loop.beginClip(.collision, location: nil, in: protection)
+        let working = Segment()
+        loop.handle(.started(working))
+        try finish(working, in: loop, directories)
+        XCTAssertEqual(protection.condition(of: try XCTUnwrap(loop.endClip(.collision))), .incomplete)
+        // This one fails when the next is recording already, so the next collision lacks nothing.
+        let failing = Segment()
+        loop.handle(.started(failing))
+        loop.beginClip(.collision, location: nil, in: protection)
+        let next = Segment()
+        loop.handle(.started(next))
+        loop.handle(.lost(failing, error))
+        XCTAssertNil(loop.endClip(.collision, through: failing.startTime), "nothing came of it")
+        loop.beginClip(.collision, location: nil, in: protection)
+        try finish(next, in: loop, directories)
+        XCTAssertEqual(protection.condition(of: try XCTUnwrap(loop.endClip(.collision))), .complete)
+    }
+
+    @MainActor
+    func testAnEmptySegmentIsNotMissing() throws {
+        let directories = try FootageDirectories()
+        defer { directories.remove() }
+        let protection = makeProtection(directories) { _ in }
+        let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments)
+        _ = try addSegments(1, to: loop, in: directories)
+        let last = Segment()
+        loop.handle(.started(last))
+        loop.beginClip(.manual, location: nil, in: protection)
+        loop.handle(.empty(last))
+        XCTAssertEqual(protection.condition(of: try XCTUnwrap(loop.endClip(.manual))), .complete)
+    }
+
+    @MainActor
+    func testADiscardedSegmentIsDeletedEvenIfItComesLate() async throws {
+        let directories = try FootageDirectories()
+        defer { directories.remove() }
+        let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments)
+        let stuck = Segment()
+        loop.handle(.started(stuck))
+        loop.discardAllSegments()
+        try finish(stuck, in: loop, directories)
+        XCTAssertTrue(loop.segments.isEmpty)
+        await waitUntil { self.videoFiles(in: directories.segments).isEmpty }
+    }
+
+    func testAPartialSaveIsNeverReportedAsAFullOne() {
+        for trigger in ClipMetadata.Trigger.allCases {
+            XCTAssertNil(ExportReport(trigger: trigger, savedSegments: 0, isPartial: true).message)
+            let full = ExportReport(trigger: trigger, savedSegments: 2, isPartial: false).message
+            let partial = ExportReport(trigger: trigger, savedSegments: 2, isPartial: true).message
+            XCTAssertNotNil(partial)
+            XCTAssertNotEqual(full, partial)
+        }
     }
 
     @MainActor
@@ -192,13 +345,19 @@ final class FootageProtectionTests: XCTestCase {
         var unmovable: Set<String> = []
     }
 
+    @MainActor
+    private func finish(_ segment: Segment, in loop: LoopBufferManager, _ directories: FootageDirectories) throws {
+        try Data([1]).write(to: directories.segments.appendingPathComponent(segment.filename))
+        loop.handle(.finished(segment))
+    }
+
     /// Finishes `count` segments (not playable) and returns their file names.
     @MainActor
     private func addSegments(_ count: Int, to loop: LoopBufferManager, in directories: FootageDirectories) throws -> [String] {
         try (0..<count).map { _ in
             let segment = Segment()
             try Data([1]).write(to: directories.segments.appendingPathComponent(segment.filename))
-            loop.addSegment(segment)
+            loop.handle(.finished(segment))
             return segment.filename
         }
     }
@@ -251,9 +410,7 @@ extension XCTestCase {
     @discardableResult
     func protect(_ files: [URL], in protection: FileProtectionManager, isComplete: Bool = true) -> String? {
         let metadata = ClipMetadata(trigger: .manual, startDate: Date(), segmentCount: files.count, duration: 1)
-        let clip = protection.protect(files, metadata: metadata, location: nil)
-        if isComplete, let clip { protection.release(clip) }
-        return clip
+        return protection.protect(files.map(ClipPart.file), metadata: metadata, location: nil, isOpen: !isComplete)
     }
 
     func videoFiles(in directory: URL) -> [String] {

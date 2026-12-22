@@ -404,6 +404,38 @@
         }
       }
     },
+    "footage.inaccessible" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some footage cannot be read right now"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分录像暂时无法读取"
+          }
+        }
+      }
+    },
+    "footage.incomplete %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Incomplete, segments are missing: %lld clips"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不完整，缺少片段：%lld 个视频"
+          }
+        }
+      }
+    },
     "footage.keep" : {
       "localizations" : {
         "en" : {
@@ -448,6 +480,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "重试"
+          }
+        }
+      }
+    },
+    "footage.saveAnyway" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save Anyway"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仍然保存"
           }
         }
       }
@@ -989,6 +1037,22 @@
         }
       }
     },
+    "status.clipIncomplete" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protected, but a segment is missing"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保护，但缺少片段"
+          }
+        }
+      }
+    },
     "status.collisionNoSegments" : {
       "localizations" : {
         "en" : {
@@ -1081,6 +1145,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已保存 %lld 段合并视频到相册"
+          }
+        }
+      }
+    },
+    "status.savedPartly %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Incomplete: saved %lld segments, others are missing or damaged"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不完整：已保存 %lld 段，其余片段缺失或损坏"
           }
         }
       }

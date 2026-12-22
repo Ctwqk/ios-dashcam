@@ -49,9 +49,9 @@ final class MediaPipelineTests: XCTestCase {
         let protection = makeProtection(directories, deny)
         protect([first, second], in: protection)
         var attempts = 0
-        protection.onExportFinished = { _, saved in
+        protection.onExportFinished = { report in
             attempts += 1
-            XCTAssertEqual(saved, 0)
+            XCTAssertEqual(report.savedSegments, 0)
         }
         protection.exportPending()
         await waitUntil { attempts == 1 }
@@ -103,10 +103,13 @@ final class MediaPipelineTests: XCTestCase {
         try Data("not a video".utf8).write(to: damaged)
         var saved = 0
         let protection = makeProtection(directories) { _ in saved += 1 }
+        var messages: [String?] = []
+        protection.onExportFinished = { messages.append($0.message) }
         protect([good, damaged], in: protection)
         protection.exportPending()
         await waitUntil { protection.status == FootageStatus(unreadableSegments: 1) }
         XCTAssertEqual(saved, 1)
+        XCTAssertEqual(messages, [ExportReport(trigger: .manual, savedSegments: 1, isPartial: true).message])
         XCTAssertEqual(videoFiles(in: directories.protected), [damaged.lastPathComponent])
         protection.retryExports()
         XCTAssertFalse(protection.status.isExporting)

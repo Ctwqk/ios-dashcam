@@ -50,9 +50,6 @@ final class DashcamViewModel: ObservableObject {
     // Collision handling
     private var isHandlingCollision = false
     private var collisionGeneration = 0
-    /// Give up waiting for the post-impact segment after this long, so one stuck
-    /// collision cannot disable collision handling for the rest of the drive.
-    private static let collisionSegmentTimeout: TimeInterval = 120
 
     private lazy var pausedSensors = PausedSensors(
         // Wall clock: the time the device sleeps counts too.
@@ -151,6 +148,7 @@ final class DashcamViewModel: ObservableObject {
     func saveAndStopRecording() {
         guard !isStopping else { return }
         let location = locationManager.lastLocation
+        let wasHandlingCollision = isHandlingCollision
         // Before stopping: the last segment would push the oldest one out of a full loop. If a collision is being
         // handled, everything is going into its clip already.
         loopBuffer.beginClip(.manual, location: location, in: fileProtection)
@@ -158,11 +156,12 @@ final class DashcamViewModel: ObservableObject {
             guard let self else { return }
             // Unless it is open still: the collision's clip has ended by now, but something may have come after it.
             self.loopBuffer.beginClip(.manual, location: location, in: self.fileProtection)
-            if let clip = self.loopBuffer.endClip(.manual), self.fileProtection.isIncomplete(clip) {
-                self.showStatus(NSLocalizedString("error.segmentsNotProtected", comment: ""))
-            } else if self.fileProtection.status.waitingClips > 0 {
+            if let clip = self.loopBuffer.endClip(.manual) {
+                self.showStatus(NSLocalizedString(self.statusKey(of: clip, ifComplete: "status.merging"), comment: ""))
+            } else if self.fileProtection.status.waitingClips > 0, !wasHandlingCollision {
                 self.showStatus(NSLocalizedString("status.merging", comment: ""))
-            } else {
+            } else if !wasHandlingCollision {
+                // Otherwise all there was went into the collision's clip, and its status is showing.
                 self.showStatus(NSLocalizedString("status.noSegments", comment: ""))
             }
             self.fileProtection.retryExports()
@@ -184,6 +183,14 @@ final class DashcamViewModel: ObservableObject {
 
     func discardFailedFootage() {
         fileProtection.discardFailed()
+    }
+
+    func saveIncompleteFootage() {
+        fileProtection.saveIncomplete()
+    }
+
+    func discardIncompleteFootage() {
+        fileProtection.discardIncomplete()
     }
 
     func saveRecoveredFootage() {
@@ -300,16 +307,19 @@ final class DashcamViewModel: ObservableObject {
     }
 
     private func setupCallbacks() {
-        let bridge = SegmentDelegateBridge { [weak self] segment in
+        let bridge = SegmentDelegateBridge { [weak self] event in
             guard let self else { return }
-            self.loopBuffer.addSegment(segment)
-            // A finished segment proves the writer works again after an earlier failure.
-            if case .error = self.recordingState, self.segmentRecorder.isRecording {
-                self.recordingState = .recording
+            self.loopBuffer.handle(event)
+            guard self.segmentRecorder.isRecording else { return }
+            switch event {
+            case .finished:
+                // A finished segment proves the writer works again after an earlier failure.
+                if case .error = self.recordingState { self.recordingState = .recording }
+            case .lost(_, let error):
+                self.recordingState = .error(error.localizedDescription)
+            case .started, .empty:
+                break
             }
-        } onError: { [weak self] error in
-            guard let self, self.segmentRecorder.isRecording else { return }
-            self.recordingState = .error(error.localizedDescription)
         }
         self.delegateBridge = bridge
         segmentRecorder.delegate = bridge
@@ -318,13 +328,8 @@ final class DashcamViewModel: ObservableObject {
             self?.handleCollision()
         }
 
-        fileProtection.onExportFinished = { [weak self] clip, savedSegments in
-            // A failure is part of `footage`, which does not disappear by itself.
-            guard let self, savedSegments > 0 else { return }
-            let format = clip.trigger == .collision
-                ? NSLocalizedString("status.collisionSavedCount %lld", comment: "")
-                : NSLocalizedString("status.savedCount %lld", comment: "")
-            self.showStatus(String(format: format, savedSegments))
+        fileProtection.onExportFinished = { [weak self] report in
+            if let message = report.message { self?.showStatus(message) }
         }
 
         storageManager.onSample = { [weak self] sample in
@@ -358,17 +363,11 @@ final class DashcamViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self, self.isHandlingCollision, self.collisionGeneration == generation else { return }
 
-            self.segmentRecorder.finishCurrentSegmentAndContinue { [weak self] in
-                // Also after the timeout below: the segment is then protected as a clip of its own.
+            // Also if the writer fails or gets stuck: the clip then lacks a segment, and says so.
+            self.segmentRecorder.finishCurrentSegmentAndContinue { [weak self] rotationDate in
                 guard let self, self.collisionGeneration == generation else { return }
-                self.finishCollision()
+                self.finishCollision(through: rotationDate)
             }
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.collisionSegmentTimeout) { [weak self] in
-            guard let self, self.isHandlingCollision, self.collisionGeneration == generation else { return }
-            Log.recording.error("timed out waiting for the post-collision segment")
-            self.finishCollision()
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
@@ -376,14 +375,11 @@ final class DashcamViewModel: ObservableObject {
         }
     }
 
-    /// The impact segment is in the clip: starts saving it. From here on the next collision can be handled.
-    private func finishCollision() {
-        // Does nothing, unless the clip ended at the timeout and the impact segment came later.
-        loopBuffer.beginClip(.collision, location: locationManager.lastLocation, in: fileProtection)
-        if let clip = loopBuffer.endClip(.collision) {
-            showStatus(NSLocalizedString(
-                fileProtection.isIncomplete(clip) ? "error.segmentsNotProtected" : "status.collisionSaving", comment: ""
-            ))
+    /// The impact segment is in the clip, or is not going to come soon: starts saving the clip if it is complete. From here
+    /// on the next collision can be handled.
+    private func finishCollision(through date: Date = .distantFuture) {
+        if let clip = loopBuffer.endClip(.collision, through: date) {
+            showStatus(NSLocalizedString(statusKey(of: clip, ifComplete: "status.collisionSaving"), comment: ""))
         } else {
             showStatus(NSLocalizedString("status.collisionNoSegments", comment: ""))
         }
@@ -391,7 +387,15 @@ final class DashcamViewModel: ObservableObject {
         fileProtection.exportPending()
     }
 
-    /// Recording stopped, so the segment with the impact is finished already.
+    private func statusKey(of clip: String, ifComplete key: String) -> String {
+        switch fileProtection.condition(of: clip) {
+        case .retrying: return "error.segmentsNotProtected"
+        case .incomplete: return "status.clipIncomplete"
+        case .complete, nil: return key
+        }
+    }
+
+    /// Recording stopped, so the segment with the impact is finished already, or is not going to come soon.
     private func finishOpenCollision() {
         guard isHandlingCollision else { return }
         finishCollision()
@@ -470,19 +474,13 @@ private final class BackgroundTask {
 // MARK: - Bridge for delegate
 
 private final class SegmentDelegateBridge: SegmentRecorderDelegate {
-    let onFinish: (Segment) -> Void
-    let onError: (Error) -> Void
+    let onEvent: (SegmentEvent) -> Void
 
-    init(onFinish: @escaping (Segment) -> Void, onError: @escaping (Error) -> Void) {
-        self.onFinish = onFinish
-        self.onError = onError
+    init(onEvent: @escaping (SegmentEvent) -> Void) {
+        self.onEvent = onEvent
     }
 
-    func segmentRecorder(_ recorder: SegmentRecorder, didFinishSegment segment: Segment) {
-        onFinish(segment)
-    }
-
-    func segmentRecorder(_ recorder: SegmentRecorder, didFailWithError error: Error) {
-        onError(error)
+    func segmentRecorder(_ recorder: SegmentRecorder, didReport event: SegmentEvent) {
+        onEvent(event)
     }
 }

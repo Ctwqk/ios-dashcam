@@ -29,7 +29,11 @@ simulator has no camera, so the live preview is replaced by the app's "camera un
   after Photos has accepted the clip. A failed save is retried with a growing delay (30 seconds to 30 minutes), when the
   app comes to the foreground, at the next launch and with *Retry*; until then the HUD keeps showing what is waiting and why.
 - **Recovery**: segments left behind by an earlier session (crash, flat battery, app closed) are never deleted at launch.
-  They are moved to `protected/`, and the HUD offers to save or delete them.
+  They are moved to `protected/`, and the HUD offers to save or delete them. Those that belong to a collision or manual
+  save join it. While a clip cannot be read, nothing is moved, because the segments might be its.
+- **Incomplete clips**: if a segment of a save is gone, or its writer failed or got stuck, the rest stays protected. It
+  is not saved as if it were everything: the HUD says that segments are missing, and offers to save the rest anyway or
+  to delete it. A segment that comes late still joins its clip, which is then saved by itself.
 - **Manual save**: tapping stop offers *Save to Photos*, *Discard*, or *Continue Recording*.
 - **HUD**: recording state and elapsed time, GPS speed (CoreLocation), segments in the buffer, free disk space,
   live g-force, collision and low-storage banners.
@@ -95,12 +99,18 @@ Writer results are delivered in recording order, and stop waits for every pendin
 discarding. Session configuration and thermal changes run on a separate session queue; UI state lives on the main actor.
 
 **Exports never read the loop's files.** Merging a 6-hour buffer can take longer than a segment lasts, so the files are
-moved to `protected/<clip>/` first and merged from there. `clip.json` next to them records the trigger, the start time
-and the location; a clip whose manifest is missing is still found. From the start of a save until its end, segments that
-are finished go straight into the clip, so a full or shrinking loop cannot drop any. A file that cannot be moved leaves
-the loop as well, so that it is not deleted: `ProtectedFootage` keeps it with its clip, the HUD says that the clip is
-incomplete, and nothing of it is saved until a retry has moved the rest. The merged copy is written to the temporary
-directory.
+moved to `protected/<clip>/` first and merged from there. From the start of a save until its end, segments that are
+finished go straight into the clip, so a full or shrinking loop cannot drop any. A file that cannot be moved leaves the
+loop as well, so that it is not deleted: `ProtectedFootage` keeps it with its clip, and nothing of the clip is saved
+until a retry has moved the rest. The merged copy is written to the temporary directory.
+
+**A clip knows what belongs to it.** `clip.json` next to the segments records the trigger, the start time, the location
+and the name of every segment in playback order, and which of them are pending (still being recorded, or not moved yet),
+missing for good, or saved already. It is written before the first file is moved, and nothing is moved if that fails.
+When the save has ended it is *sealed*: the list is final. Only a sealed clip with nothing pending or missing is saved
+without asking. If the app is killed before that, or the manifest is lost, the clip is found, but the user decides about
+it. A writer gets 120 seconds to finish a segment; after that the clip ends without it, and the next collision can be
+handled.
 
 ## Permissions
 
@@ -132,8 +142,8 @@ contains the original author's team ID). The camera, motion sensors and GPS only
 
 ## Tests
 
-The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 113 XCTest cases).
-Another 24 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
+The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 140 XCTest cases).
+Another 30 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
 
 ```bash
 make test-core        # swift test on the macOS host (also works on Linux: cd dashcam/DashCamCore && swift test)
@@ -145,15 +155,16 @@ make screenshots      # build, launch in a simulator, write build/screenshots/*.
 
 What the tests cover: loop-buffer eviction order and limits; collision threshold, de-duplication of one impact sampled
 at 50 Hz, and the debounce window; storage quota maths (how many segments to drop for a given shortfall); protecting,
-recovering and removing clips on disk, also when files cannot be moved or directories cannot be read; when sensors stop
-during a pause; export order, retry delays and what waits for the user; file-name format, round-trip parsing and
-rejection of foreign files; configuration persistence and range validation; encoder bit-rate based size estimates;
-thermal frame-rate throttling; clip metadata; out-of-order writer completion and stop barriers.
+recovering and removing clips on disk, also when files cannot be moved, manifests cannot be written or are lost,
+directories cannot be read, or the app is killed in between; segments that are missing or late; when sensors stop during
+a pause; export order, retry delays and what waits for the user; file-name format, round-trip parsing and rejection of
+foreign files; configuration persistence and range validation; encoder bit-rate based size estimates; thermal frame-rate
+throttling; clip metadata; out-of-order and stuck writers, and stop barriers.
 The simulator adapter tests verify playable H.264 output, a two-segment passthrough merge, rejection of corrupt input,
-an unfinished segment that is still playable, protecting out of the loop (full, shrinking), clips that lack their impact
-segment, recovery at launch, failed saves that keep the footage and are retried, damaged segments and ones that cannot
-be read for a moment, overlapping interruptions, cancelled restarts, observer registration, and runtime-error pausing
-and back-off.
+an unfinished segment that is still playable, protecting out of the loop (full, shrinking), clips whose impact segment
+cannot be moved, failed, or comes after the timeout, partial saves that say so, recovery at launch, failed saves that
+keep the footage and are retried, damaged segments and ones that cannot be read for a moment, overlapping interruptions,
+cancelled restarts, observer registration, and runtime-error pausing and back-off.
 
 ## Project layout
 
@@ -191,13 +202,15 @@ docs/              screenshots captured by CI
 - **Keep footage if the save fails.** Only segments that are in Photos are removed. A segment that cannot be played does
   not block the others: it is reported and stays on disk until the user deletes it. An error that says nothing about the
   file itself (the media services were reset) is not damage: the whole clip is retried. A crash between saving and
-  removing can put a clip into Photos twice, but never loses it.
+  noting that can put a clip into Photos twice, but never loses it.
 
 ## Known limitations and roadmap
 
 - Resolution, codec and segment length are fixed in code (Settings shows them read-only); only loop length and collision
   sensitivity can be changed.
-- A segment whose writer *fails* while the app keeps running (for example on a full disk) is still discarded.
+- A segment whose writer *fails* while the app keeps running (for example on a full disk) is lost. A clip saved while the
+  gap is in the loop is reported as incomplete.
+- On a disk so full that not even `clip.json` can be written, a save waits (and the HUD says so) until there is space.
 - Footage of earlier sessions that is neither saved nor deleted accumulates and takes space.
 - Saving a clip is not continued while the app is suspended in the background; it is retried in the foreground.
 - No in-app clip browser; clips live in Photos. `Segment.isProtected` is a leftover and unused.
@@ -218,8 +231,9 @@ Verified in CI on a `macos-latest` runner (Xcode 26.6, iOS 26.5 SDK), before pro
 - SwiftLint reports no violations;
 - the app installs and launches in the simulator and renders the HUD and the Settings sheet (screenshots above).
 
-Protect-first saving, recovery and the retries have only been run on Linux so far: the 113 core tests, and the app layer
-compiled against stand-ins for Apple's frameworks. They still need a CI run, and a real crash on a real iPhone.
+Protect-first saving, recovery and the retries have only been run on Linux so far: the 140 core tests, and the app layer
+(without the views) compiled against stand-ins for Apple's frameworks, also with writers that fail or get stuck. They
+still need a CI run, and a real crash on a real iPhone.
 
 **Not verified on hardware.** Neither CI nor this review had an iPhone. Live camera/audio capture, HEVC encoding,
 saving to Photos, accelerometer-based detection, GPS, thermal throttling and real background behavior have not been

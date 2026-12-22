@@ -76,6 +76,36 @@ final class OrderedCompletionQueueTests: XCTestCase {
         XCTAssertEqual(delivered, [1])
     }
 
+    func testAStuckWriterDoesNotKeepBackTheOthersAndIsDeliveredOnceItIsDone() {
+        let queue = OrderedCompletionQueue<String>()
+        var events: [String] = []
+        let stuck = queue.enqueue { events.append($0) }
+        queue.barrier { events.append("collision") }
+        let next = queue.enqueue { events.append($0) }
+        queue.barrier { events.append("stop") }
+        queue.complete(next, with: "next")
+        XCTAssertEqual(events, [])
+
+        queue.expire(stuck)
+        XCTAssertEqual(events, ["collision", "next", "stop"])
+        queue.expire(next)
+        queue.complete(stuck, with: "stuck")
+        queue.complete(stuck, with: "stuck")
+        XCTAssertEqual(events, ["collision", "next", "stop", "stuck"])
+    }
+
+    func testAResultThatComesBeforeItsTurnIsNotLate() {
+        let queue = OrderedCompletionQueue<String>()
+        var events: [String] = []
+        let first = queue.enqueue { events.append($0) }
+        let second = queue.enqueue { events.append($0) }
+        queue.expire(second)
+        queue.complete(second, with: "second")
+        XCTAssertEqual(events, [], "the first one is still being waited for")
+        queue.complete(first, with: "first")
+        XCTAssertEqual(events, ["first", "second"])
+    }
+
     func testIdleBarrierRunsImmediately() {
         let queue = OrderedCompletionQueue<Int>()
         var stopped = false

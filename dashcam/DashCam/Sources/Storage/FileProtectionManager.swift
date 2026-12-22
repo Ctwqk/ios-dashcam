@@ -12,10 +12,37 @@ struct FootageStatus: Equatable {
     var isExporting = false
     /// Why the last attempt failed, while a failed clip is waiting.
     var waitingReason: String?
+    /// Collision and manual clips of which segments are missing, or may be; the user decides whether to save the rest.
+    var incompleteClips = 0
     /// Segments left behind by an earlier session; the user decides whether to save them.
     var recoveredSegments = 0
     /// Segments that cannot be played.
     var unreadableSegments = 0
+    /// Whether there may be more, but it cannot be read at the moment.
+    var isInaccessible = false
+}
+
+/// What an attempt to save a clip led to.
+struct ExportReport {
+    let trigger: ClipMetadata.Trigger
+    /// 0 if it failed. The reason is then part of `FootageStatus`, which does not disappear by itself.
+    let savedSegments: Int
+    /// Whether what is in Photos is less than what was, or should have been, recorded.
+    let isPartial: Bool
+
+    /// What to tell the user. Never says just "saved" if that is not all.
+    var message: String? {
+        guard savedSegments > 0 else { return nil }
+        let format: String
+        if isPartial {
+            format = NSLocalizedString("status.savedPartly %lld", comment: "")
+        } else if trigger == .collision {
+            format = NSLocalizedString("status.collisionSavedCount %lld", comment: "")
+        } else {
+            format = NSLocalizedString("status.savedCount %lld", comment: "")
+        }
+        return String(format: format, savedSegments)
+    }
 }
 
 /// Keeps protected footage safe and gets it into the Photos library.
@@ -73,8 +100,8 @@ final class FileProtectionManager: ObservableObject {
     /// Clips saved to Photos since launch.
     @Published private(set) var savedCount = 0
 
-    /// Called on the main thread after each attempt, with the number of segments saved (0 if it failed).
-    var onExportFinished: ((ProtectedClip, Int) -> Void)?
+    /// Called on the main thread after each attempt.
+    var onExportFinished: ((ExportReport) -> Void)?
 
     private let fileManager = FileManager.default
     private let exportDirectory: URL
@@ -119,35 +146,44 @@ final class FileProtectionManager: ObservableObject {
         publish()
     }
 
-    /// Takes over finished segments, as a new clip or as part of clip `id`, which is then held until `release`.
-    /// Returns the clip's id. Files that cannot be moved to protected storage now are tried again before it is saved.
-    func protect(
-        _ files: [URL],
-        metadata: ClipMetadata,
-        location: CLLocation?,
-        addingTo id: String? = nil
-    ) -> String? {
+    /// Makes a new clip of segments and returns its id. An open one is not saved until `release`.
+    /// Files that cannot be moved to protected storage now are tried again before it is saved.
+    func protect(_ parts: [ClipPart], metadata: ClipMetadata, location: CLLocation?, isOpen: Bool) -> String? {
         let id = footage.protect(
-            files, metadata: metadata, location: location.map(ClipLocation.init), addingTo: id, now: Date()
+            parts, metadata: metadata, location: location.map(ClipLocation.init), isOpen: isOpen, now: Date()
         )
-        if let id {
-            footage.hold(id)
-            if footage.isIncomplete(id) {
-                Log.storage.error("some segments could not be moved to protected storage")
-            }
-        }
+        if let id { logProblems(of: id) }
         publish()
         return id
     }
 
-    /// Lets a clip be saved: no more footage is being added to it.
-    func release(_ id: String) {
-        footage.release(id)
+    /// Adds segments to a clip, or tells what became of those it is waiting for, also after `release`.
+    /// Returns `false` if there is no such clip any more.
+    func add(_ parts: [ClipPart], to id: String) -> Bool {
+        let exists = footage.add(parts, to: id, now: Date())
+        logProblems(of: id)
+        publish()
+        return exists
     }
 
-    /// Whether the clip lacks segments that could not be moved to protected storage yet.
-    func isIncomplete(_ id: String) -> Bool {
-        footage.isIncomplete(id)
+    /// Lets a clip be saved: no more footage is being added to it, except what it is waiting for.
+    func release(_ id: String) {
+        footage.release(id, now: Date())
+        logProblems(of: id)
+        publish()
+    }
+
+    /// Whether anything is missing from the clip. `nil` if there is no such clip (any more).
+    func condition(of id: String) -> ProtectedFootage.Condition? {
+        footage.condition(of: id)
+    }
+
+    private func logProblems(of id: String) {
+        switch footage.condition(of: id) {
+        case .retrying: Log.storage.error("some segments could not be moved to protected storage")
+        case .incomplete: Log.storage.error("a clip lacks segments")
+        case .complete, nil: break
+        }
     }
 
     // MARK: - Save
@@ -170,7 +206,7 @@ final class FileProtectionManager: ObservableObject {
 
     /// Tries failed clips again without waiting for their delay.
     func retryExports() {
-        footage.retryNow()
+        footage.retryNow(now: Date())
         exportPending()
     }
 
@@ -180,10 +216,21 @@ final class FileProtectionManager: ObservableObject {
         exportPending()
     }
 
+    /// Saves what there is of the clips that lack segments.
+    func saveIncomplete() {
+        footage.approveIncomplete()
+        publish()
+        exportPending()
+    }
+
     // MARK: - Discard (only on the user's request)
 
     func discardRecovered() {
         discard { try $0.discardRecovered() }
+    }
+
+    func discardIncomplete() {
+        discard { try $0.discardIncomplete() }
     }
 
     func discardFailed() {
@@ -199,10 +246,12 @@ final class FileProtectionManager: ObservableObject {
     private func finish(_ clip: ProtectedClip, with result: Result<SavedFiles, SaveError>) {
         isExporting = false
         var savedSegments = 0
+        var isPartial = !clip.isComplete
         switch result {
         case .success(let saved):
             savedSegments = saved.files.count
             savedCount += 1
+            isPartial = isPartial || saved.unreadableCount > 0
             let message = saved.unreadableCount > 0 ? SaveError.unreadable.message : nil
             do {
                 try footage.saved(saved.files, of: clip, unreadable: message, now: Date())
@@ -213,7 +262,7 @@ final class FileProtectionManager: ObservableObject {
             footage.failed(clip, error.failure, message: error.message, now: Date())
         }
         publish()
-        onExportFinished?(clip, savedSegments)
+        onExportFinished?(ExportReport(trigger: clip.trigger, savedSegments: savedSegments, isPartial: isPartial))
         exportPending()
     }
 
@@ -302,8 +351,10 @@ final class FileProtectionManager: ObservableObject {
             waitingClips: footage.waitingClips,
             isExporting: isExporting,
             waitingReason: footage.waitingReason,
+            incompleteClips: footage.incompleteClips,
             recoveredSegments: footage.recoveredSegments,
-            unreadableSegments: footage.unreadableSegments
+            unreadableSegments: footage.unreadableSegments,
+            isInaccessible: footage.isInaccessible
         )
     }
 

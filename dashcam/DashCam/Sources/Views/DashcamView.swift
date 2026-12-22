@@ -358,7 +358,7 @@ private struct FootageStatusView: View {
     @ObservedObject var viewModel: DashcamViewModel
     @State private var pendingDiscard: Discard?
 
-    private enum Discard { case failed, recovered, unreadable }
+    private enum Discard { case failed, incomplete, recovered, unreadable }
 
     private var footage: FootageStatus { viewModel.footage }
     private var isIdle: Bool { viewModel.recordingState == .idle }
@@ -373,6 +373,19 @@ private struct FootageStatusView: View {
                         Button("footage.retry") { viewModel.retryExports() }
                         if isIdle { discardButton(.failed) }
                     }
+                }
+            }
+            if footage.incompleteClips > 0 {
+                row(Text("footage.incomplete \(footage.incompleteClips)")) {
+                    if isIdle {
+                        Button("footage.saveAnyway") { viewModel.saveIncompleteFootage() }
+                        discardButton(.incomplete)
+                    }
+                }
+            }
+            if footage.isInaccessible {
+                row(Text("footage.inaccessible")) {
+                    Button("footage.retry") { viewModel.retryExports() }
                 }
             }
             if isIdle, footage.recoveredSegments > 0 {
@@ -412,6 +425,7 @@ private struct FootageStatusView: View {
     private func perform(_ discard: Discard) {
         switch discard {
         case .failed: viewModel.discardFailedFootage()
+        case .incomplete: viewModel.discardIncompleteFootage()
         case .recovered: viewModel.discardRecoveredFootage()
         case .unreadable: viewModel.discardUnreadableFootage()
         }

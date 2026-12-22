@@ -3,8 +3,7 @@ import Combine
 import DashCamCore
 
 protocol SegmentRecorderDelegate: AnyObject {
-    func segmentRecorder(_ recorder: SegmentRecorder, didFinishSegment segment: Segment)
-    func segmentRecorder(_ recorder: SegmentRecorder, didFailWithError error: Error)
+    func segmentRecorder(_ recorder: SegmentRecorder, didReport event: SegmentEvent)
 }
 
 /// Turns the camera's frame stream into back-to-back segment files.
@@ -37,6 +36,9 @@ final class SegmentRecorder: ObservableObject {
     /// (for example a full disk) cannot spin at the frame rate.
     private var nextWriterAttempt = Date.distantPast
     private static let retryDelay: TimeInterval = 2
+    /// Nothing waits longer than this for a writer to finish its file, so that a stuck one cannot block saving and
+    /// collision handling for the rest of the drive. If it does finish later, its segment is still reported.
+    private static let finalizationTimeout: TimeInterval = 120
 
     init(cameraManager: CameraManager, config: DashcamConfig) {
         self.cameraManager = cameraManager
@@ -62,7 +64,7 @@ final class SegmentRecorder: ObservableObject {
     }
 
     /// Stops recording and finishes the active writer.
-    /// The optional `completion` is called on the main queue after the last segment is delivered.
+    /// The optional `completion` is called on the main queue after the last segment is delivered, or has timed out.
     func stopRecording(completion: (() -> Void)? = nil) {
         isRecording = false
         segmentTimer?.invalidate()
@@ -93,19 +95,19 @@ final class SegmentRecorder: ObservableObject {
 
     /// Force-finishes the current segment and continues recording.
     /// The finished segment is delivered via delegate; a new segment starts immediately.
-    func finishCurrentSegmentAndContinue(completion: @escaping () -> Void) {
+    /// `completion` is called on the main queue once all segments started before the date it gets are delivered, or have
+    /// timed out.
+    func finishCurrentSegmentAndContinue(completion: @escaping (Date) -> Void) {
         segmentTimer?.invalidate()
         segmentTimer = nil
 
         cameraManager.bufferQueue.async { [weak self] in
             guard let self else { return }
-            if self.acceptingFrames {
-                self.rotateWriter(completion: completion)
-            } else {
-                // An interruption may have stopped the writer during the impact delay.
-                self.finalizations.barrier {
-                    DispatchQueue.main.async(execute: completion)
-                }
+            let date = Date()
+            // An interruption may have stopped the writer during the impact delay.
+            if self.acceptingFrames { self.rotateWriter() }
+            self.finalizations.barrier {
+                DispatchQueue.main.async { completion(date) }
             }
         }
     }
@@ -162,21 +164,23 @@ final class SegmentRecorder: ObservableObject {
             activeWriter = writer
 
             DispatchQueue.main.async { [weak self] in
-                self?.currentSegment = segment
-                self?.scheduleRotationTimer()
+                guard let self else { return }
+                self.currentSegment = segment
+                self.delegate?.segmentRecorder(self, didReport: .started(segment))
+                self.scheduleRotationTimer()
             }
         } catch {
             nextWriterAttempt = Date().addingTimeInterval(Self.retryDelay)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.delegate?.segmentRecorder(self, didFailWithError: error)
+                self.delegate?.segmentRecorder(self, didReport: .lost(segment, error))
             }
         }
     }
 
     /// Swap the active writer: the current one becomes outgoing and a new one is created.
     /// The next incoming buffer goes to the new writer.
-    private func rotateWriter(completion: (() -> Void)? = nil) {
+    private func rotateWriter() {
         guard acceptingFrames else { return }
 
         let outgoingWriter = activeWriter
@@ -190,23 +194,19 @@ final class SegmentRecorder: ObservableObject {
             createNewWriter()
         }
 
-        if let outgoing = outgoingWriter {
-            finish(outgoing, completion: completion)
-        } else {
-            finalizations.barrier {
-                DispatchQueue.main.async { completion?() }
-            }
-        }
+        if let outgoingWriter { finish(outgoingWriter) }
     }
 
-    /// Completion order from AVFoundation is unspecified. Deliver in recording order,
-    /// and bind an impact callback to its own writer instead of whichever finishes first.
-    private func finish(_ writer: SegmentWriter, completion: (() -> Void)? = nil) {
+    /// Completion order from AVFoundation is unspecified. Deliver in recording order, so that a barrier after an impact
+    /// waits for the writer with the impact instead of whichever finishes first.
+    private func finish(_ writer: SegmentWriter) {
         let ticket = finalizations.enqueue { [weak self] result in
             DispatchQueue.main.async {
                 self?.deliver(result, from: writer)
-                completion?()
             }
+        }
+        cameraManager.bufferQueue.asyncAfter(deadline: .now() + Self.finalizationTimeout) { [weak self] in
+            self?.finalizations.expire(ticket)
         }
         writer.finish { [weak self] result in
             guard let self else { return }
@@ -221,11 +221,10 @@ final class SegmentRecorder: ObservableObject {
     private func deliver(_ result: Result<Segment, Error>, from writer: SegmentWriter) {
         switch result {
         case .success(let segment):
-            if FileManager.default.fileExists(atPath: writer.outputURL.path) {
-                delegate?.segmentRecorder(self, didFinishSegment: segment)
-            }
+            let hasFile = FileManager.default.fileExists(atPath: writer.outputURL.path)
+            delegate?.segmentRecorder(self, didReport: hasFile ? .finished(segment) : .empty(segment))
         case .failure(let error):
-            delegate?.segmentRecorder(self, didFailWithError: error)
+            delegate?.segmentRecorder(self, didReport: .lost(writer.segment, error))
         }
     }
 

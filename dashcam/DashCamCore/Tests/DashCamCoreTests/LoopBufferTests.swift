@@ -87,4 +87,14 @@ final class LoopBufferTests: XCTestCase {
         XCTAssertEqual(LoopBufferPolicy.maxSegments(bufferDuration: 900, segmentDuration: 0), 1)
         XCTAssertEqual(LoopBufferPolicy.maxSegments(bufferDuration: -5, segmentDuration: 60), 1)
     }
+
+    func testALateSegmentGoesToItsPlace() {
+        let segments = makeSegments(4)
+        var buffer = LoopBuffer(maxSegments: 3)
+        buffer.append(segments[1])
+        buffer.append(segments[2])
+        buffer.append(segments[0])
+        XCTAssertEqual(buffer.segments, Array(segments[..<3]))
+        XCTAssertEqual(buffer.append(segments[3]), [segments[0]])
+    }
 }

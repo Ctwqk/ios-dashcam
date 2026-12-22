@@ -1,45 +1,26 @@
 import XCTest
 @testable import DashCamCore
 
-final class ProtectedFootageTests: XCTestCase {
-    /// Which files cannot be moved, and which directories cannot be listed, at the moment.
-    private final class Faults: @unchecked Sendable {
-        var unmovable: Set<String> = []
-        var unlistable: Set<String> = []
-    }
-
-    private var root = URL(fileURLWithPath: "/")
-    private let faults = Faults()
-    private var loop: URL { root.appendingPathComponent("segments") }
-    private var protected: URL { root.appendingPathComponent("protected") }
-
-    override func setUpWithError() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("footage-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: loop, withIntermediateDirectories: true)
-    }
-
-    override func tearDownWithError() throws {
-        try FileManager.default.removeItem(at: root)
-    }
-
+final class ProtectedFootageTests: FootageTestCase {
     // MARK: - Segments that cannot be moved
 
     func testAClipWithoutItsImpactSegmentIsReportedAndNotSaved() throws {
         var footage = makeFootage()
         let files = try writeSegments(3)
         faults.unmovable = [files[2].lastPathComponent]
-        let id = try XCTUnwrap(footage.protect(Array(files[..<2]), metadata: metadata(), location: nil, now: time(0)))
-        footage.hold(id)
-        XCTAssertFalse(footage.isIncomplete(id))
+        let id = try XCTUnwrap(protect(Array(files[..<2]), in: &footage, isOpen: true))
+        XCTAssertEqual(footage.condition(of: id), .complete)
+        XCTAssertNil(footage.next(now: time(0)), "still open")
 
-        footage.protect([files[2]], metadata: metadata(), location: nil, addingTo: id, now: time(0))
-        footage.release(id)
+        XCTAssertTrue(footage.add([.file(files[2])], to: id, now: time(0)))
+        footage.release(id, now: time(0))
 
-        XCTAssertTrue(footage.isIncomplete(id))
+        XCTAssertEqual(footage.condition(of: id), .retrying)
         XCTAssertEqual(footage.waitingClips, 1)
         XCTAssertEqual(footage.waitingReason, "incomplete")
+        XCTAssertEqual(footage.incompleteClips, 0, "nobody has to decide anything yet")
         XCTAssertNil(footage.next(now: time(0)))
-        XCTAssertEqual(footage.nextRetry, time(30))
+        XCTAssertEqual(footage.nextRetry, time(60))
     }
 
     func testARetryMovesTheMissingSegmentAndThenOffersTheWholeClip() throws {
@@ -47,19 +28,19 @@ final class ProtectedFootageTests: XCTestCase {
         let files = try writeSegments(3)
         // The middle one: it has to get back to its place.
         faults.unmovable = [files[1].lastPathComponent]
-        let id = try XCTUnwrap(footage.protect(files, metadata: metadata(), location: nil, now: time(0)))
+        let id = try XCTUnwrap(protect(files, in: &footage))
 
         XCTAssertNil(footage.next(now: time(30)), "tried again, and failed again")
         XCTAssertEqual(footage.nextRetry, time(90))
         faults.unmovable = []
         XCTAssertNil(footage.next(now: time(31)), "not due yet")
-        footage.retryNow()
+        footage.retryNow(now: time(31))
         let clip = try XCTUnwrap(footage.next(now: time(31)))
 
         XCTAssertEqual(clip.id, id)
         XCTAssertEqual(names(clip.files), names(files))
         XCTAssertTrue(clip.pendingFiles.isEmpty)
-        XCTAssertFalse(footage.isIncomplete(id))
+        XCTAssertEqual(footage.condition(of: id), .complete)
         XCTAssertNil(footage.waitingReason)
         XCTAssertEqual(try contents(of: loop), [])
     }
@@ -68,7 +49,7 @@ final class ProtectedFootageTests: XCTestCase {
         var footage = makeFootage()
         let files = try writeSegments(2)
         faults.unmovable = Set(names(files))
-        let id = try XCTUnwrap(footage.protect(files, metadata: metadata(), location: nil, now: time(0)))
+        let id = try XCTUnwrap(protect(files, in: &footage))
 
         XCTAssertEqual(footage.waitingClips, 1)
         XCTAssertEqual(footage.waitingReason, "incomplete")
@@ -84,29 +65,63 @@ final class ProtectedFootageTests: XCTestCase {
         var footage = makeFootage(backoff: RetryBackoff(base: 0, cap: 0))
         let files = try writeSegments(2)
         faults.unmovable = [files[0].lastPathComponent]
-        footage.protect([files[0]], metadata: metadata(), location: nil, now: time(0))
+        protect([files[0]], in: &footage)
         XCTAssertNil(footage.next(now: time(0)), "returns even without a delay between attempts")
 
         footage = makeFootage()
-        footage.protect([files[0]], metadata: metadata(), location: nil, now: time(0))
-        let second = footage.protect([files[1]], metadata: metadata(startingAt: 60), location: nil, now: time(0))
+        protect([files[0]], in: &footage)
+        let second = protect([files[1]], in: &footage, startingAt: 60)
         XCTAssertEqual(footage.next(now: time(30))?.id, second)
     }
 
-    func testAMissingSegmentIsNotWaitedForForever() throws {
+    func testAMissingSegmentIsNotWaitedForButNeverForgotten() throws {
         var footage = makeFootage()
         let files = try writeSegments(2)
         faults.unmovable = [files[1].lastPathComponent]
-        footage.protect(files, metadata: metadata(), location: nil, now: time(0))
+        let id = try XCTUnwrap(protect(files, in: &footage))
         try FileManager.default.removeItem(at: files[1])
-        XCTAssertEqual(footage.next(now: time(30)).map { names($0.files) }, names([files[0]]))
+
+        XCTAssertNil(footage.next(now: time(30)), "what is left must not pass for the whole clip")
+        XCTAssertEqual(footage.condition(of: id), .incomplete)
+        XCTAssertEqual(footage.waitingClips, 0)
+        XCTAssertEqual(footage.incompleteClips, 1)
+        XCTAssertNil(footage.nextRetry, "trying again does not bring it back")
+
+        // The next launch knows it, too.
+        footage = makeFootage()
+        try footage.recoverSegments(from: loop, now: time(0))
+        XCTAssertNil(footage.next(now: .distantFuture))
+        XCTAssertEqual(footage.incompleteClips, 1)
+
+        footage.approveIncomplete()
+        let clip = try XCTUnwrap(footage.next(now: time(0)))
+        XCTAssertEqual(names(clip.files), names([files[0]]))
+        XCTAssertEqual(clip.missingFiles, names([files[1]]))
+        try footage.saved(clip.files, of: clip, unreadable: nil, now: time(0))
+        XCTAssertEqual(footage.incompleteClips, 0)
+        XCTAssertEqual(try contents(of: protected), [])
+    }
+
+    func testASegmentIsOnlyGoneIfItsDirectoryCanBeRead() throws {
+        var footage = makeFootage()
+        let files = try writeSegments(2)
+        faults.unmovable = [files[1].lastPathComponent]
+        faults.unlistable = ["segments"]
+        let id = try XCTUnwrap(protect(files, in: &footage))
+        XCTAssertNil(footage.next(now: time(30)))
+        XCTAssertEqual(footage.condition(of: id), .retrying)
+
+        faults.unlistable = []
+        faults.unmovable = []
+        footage.retryNow(now: time(30))
+        XCTAssertEqual(footage.next(now: time(30)).map { names($0.files) }, names(files))
     }
 
     func testAMissingSegmentJoinsItsClipAfterARelaunch() throws {
         let files = try writeSegments(3)
         faults.unmovable = [files[1].lastPathComponent]
         var footage = makeFootage()
-        let id = footage.protect(files, metadata: metadata(), location: nil, now: time(0))
+        let id = protect(files, in: &footage)
 
         // Still not possible at the next launch, and the loop's directory cannot even be read at the one after it.
         footage = makeFootage()
@@ -146,7 +161,7 @@ final class ProtectedFootageTests: XCTestCase {
         var footage = makeFootage()
         let files = try writeSegments(3)
         faults.unmovable = [files[1].lastPathComponent]
-        footage.protect(Array(files[..<2]), metadata: metadata(), location: nil, now: time(0))
+        protect(Array(files[..<2]), in: &footage)
         try footage.discardFailed()
 
         XCTAssertEqual(footage.waitingClips, 0)
@@ -159,7 +174,7 @@ final class ProtectedFootageTests: XCTestCase {
     func testATransientReadErrorLosesNeitherFilesNorState() throws {
         var footage = makeFootage()
         let files = try writeSegments(3)
-        let id = try XCTUnwrap(footage.protect(files, metadata: metadata(), location: nil, now: time(0)))
+        let id = try XCTUnwrap(protect(files, in: &footage))
         let clip = try XCTUnwrap(footage.next(now: time(0)))
 
         // Two of three are in Photos, the third cannot be played. Then the directory cannot be read.
@@ -167,11 +182,11 @@ final class ProtectedFootageTests: XCTestCase {
         XCTAssertThrowsError(try footage.saved(Array(clip.files[..<2]), of: clip, unreadable: "damaged", now: time(0)))
         XCTAssertGreaterThan(footage.unreadableSegments, 0, "not forgotten")
         faults.unlistable = ["protected"]
-        footage.retryNow()
+        footage.retryNow(now: time(0))
         XCTAssertGreaterThan(footage.unreadableSegments, 0)
 
         faults.unlistable = []
-        footage.retryNow()
+        footage.retryNow(now: time(0))
         XCTAssertEqual(footage.unreadableSegments, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: clip.files[2].path))
         XCTAssertNil(footage.next(now: time(0)))
@@ -179,11 +194,11 @@ final class ProtectedFootageTests: XCTestCase {
 
     func testASavedClipIsNotSavedAgainWhenItsDirectoryCannotBeRead() throws {
         var footage = makeFootage()
-        let id = try XCTUnwrap(footage.protect(try writeSegments(2), metadata: metadata(), location: nil, now: time(0)))
+        let id = try XCTUnwrap(protect(try writeSegments(2), in: &footage))
         let clip = try XCTUnwrap(footage.next(now: time(0)))
         faults.unlistable = [id]
         XCTAssertThrowsError(try footage.saved(clip.files, of: clip, unreadable: nil, now: time(0)))
-        footage.retryNow()
+        footage.retryNow(now: time(0))
         XCTAssertNil(footage.next(now: time(9999)))
         XCTAssertEqual(footage.waitingClips, 0)
 
@@ -192,9 +207,25 @@ final class ProtectedFootageTests: XCTestCase {
         XCTAssertEqual(try contents(of: protected), [], "the next launch clears the empty directory")
     }
 
+    func testSegmentsThatVanishFromAClipAreMissingUnlessTheyWereSaved() throws {
+        var footage = makeFootage()
+        let files = try writeSegments(3)
+        let id = try XCTUnwrap(protect(files, in: &footage))
+        let clip = try XCTUnwrap(footage.next(now: time(0)))
+        try footage.saved([clip.files[0]], of: clip, unreadable: "damaged", now: time(0))
+        footage = makeFootage()
+        XCTAssertEqual(footage.condition(of: id), .complete)
+
+        try FileManager.default.removeItem(at: clip.files[1])
+        XCTAssertEqual(try reloaded(id).missingFiles, names([files[1]]))
+        footage.retryNow(now: time(0))
+        XCTAssertEqual(footage.condition(of: id), .incomplete)
+        XCTAssertNil(footage.next(now: .distantFuture))
+    }
+
     func testAFailedSaveWaitsAndKeepsEverything() throws {
         var footage = makeFootage()
-        footage.protect(try writeSegments(2), metadata: metadata(), location: nil, now: time(0))
+        protect(try writeSegments(2), in: &footage)
         let clip = try XCTUnwrap(footage.next(now: time(0)))
         footage.failed(clip, .retryable, message: "busy", now: time(0))
         XCTAssertEqual(footage.waitingReason, "busy")
@@ -205,48 +236,7 @@ final class ProtectedFootageTests: XCTestCase {
 
     func testNothingToProtect() {
         var footage = makeFootage()
-        XCTAssertNil(footage.protect([], metadata: metadata(), location: nil, now: time(0)))
+        XCTAssertNil(protect([], in: &footage))
         XCTAssertEqual(footage.waitingClips, 0)
-    }
-
-    // MARK: - Helpers
-
-    /// A new value finds everything on disk, as after a relaunch.
-    private func makeFootage(backoff: RetryBackoff = RetryBackoff(base: 30, cap: 1800)) -> ProtectedFootage {
-        let faults = faults
-        let store = ProtectedClipStore(directory: protected, fileSystem: ClipFileSystem(
-            contents: { url in
-                if faults.unlistable.contains(url.lastPathComponent) { throw CocoaError(.fileReadUnknown) }
-                return try ClipFileSystem.live.contents(url)
-            },
-            move: { file, destination in
-                if faults.unmovable.contains(file.lastPathComponent) { throw CocoaError(.fileWriteUnknown) }
-                try ClipFileSystem.live.move(file, destination)
-            }
-        ))
-        return ProtectedFootage(store: store, backoff: backoff, incompleteMessage: "incomplete")
-    }
-
-    private func metadata(startingAt offset: TimeInterval = 0) -> ClipMetadata {
-        ClipMetadata(
-            trigger: .collision, startDate: referenceDate.addingTimeInterval(offset), segmentCount: 1, duration: 60
-        )
-    }
-
-    private func time(_ offset: TimeInterval) -> Date { referenceDate.addingTimeInterval(offset) }
-
-    private func writeSegments(_ count: Int) throws -> [URL] {
-        try makeSegments(count).enumerated().map { index, segment in
-            let url = loop.appendingPathComponent(segment.filename)
-            try Data("\(index)".utf8).write(to: url)
-            try FileManager.default.setAttributes([.modificationDate: segment.startTime], ofItemAtPath: url.path)
-            return url
-        }
-    }
-
-    private func names(_ files: [URL]) -> [String] { files.map(\.lastPathComponent) }
-
-    private func contents(of directory: URL) throws -> [String] {
-        try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
     }
 }

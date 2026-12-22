@@ -3,8 +3,8 @@ import Foundation
 /// Decides which protected clip is saved to Photos next, and what is still waiting and why.
 ///
 /// The clips themselves are on disk (`ProtectedClipStore`), so everything here can be rebuilt after a relaunch.
-/// Collision and manual clips are saved without asking. Recovered footage waits until the user chooses to save or
-/// discard it.
+/// Collision and manual clips are saved without asking, if they are complete. A clip that lacks segments would look like a
+/// whole one in Photos, so that waits until the user chooses to save or discard it, and so does recovered footage.
 public struct ExportQueue: Equatable, Sendable {
     public enum Failure: Equatable, Sendable {
         /// Worth trying again on its own (no space for the merge, Photos busy ...).
@@ -25,6 +25,7 @@ public struct ExportQueue: Equatable, Sendable {
     public private(set) var clips: [ProtectedClip] = []
     private var backoff: RetryBackoff
     private var open: Set<String> = []
+    private var retrying: Set<String> = []
     private var approved: Set<String> = []
     private var finished: Set<String> = []
     private var attempts: [String: Attempt] = [:]
@@ -35,9 +36,11 @@ public struct ExportQueue: Equatable, Sendable {
 
     // MARK: - Contents
 
-    /// Replaces the list with what is on disk now.
-    public mutating func update(_ clips: [ProtectedClip]) {
+    /// Replaces the list with what is on disk now. Those in `retrying` are not as they should be, but nobody has to be
+    /// asked yet: `next(now:)` offers them, to be put in order instead of saved.
+    public mutating func update(_ clips: [ProtectedClip], retrying: Set<String> = []) {
         self.clips = clips
+        self.retrying = retrying
         let ids = Set(clips.map(\.id))
         open.formIntersection(ids)
         approved.formIntersection(ids)
@@ -50,8 +53,13 @@ public struct ExportQueue: Equatable, Sendable {
     public mutating func release(_ id: String) { open.remove(id) }
 
     /// The user wants the recovered footage in Photos.
-    public mutating func approveRecovered() {
-        for clip in recovered {
+    public mutating func approveRecovered() { approve(recovered) }
+
+    /// The user wants what there is of the incomplete clips in Photos.
+    public mutating func approveIncomplete() { approve(incomplete) }
+
+    private mutating func approve(_ clips: [ProtectedClip]) {
+        for clip in clips {
             approved.insert(clip.id)
             attempts[clip.id] = nil
         }
@@ -66,7 +74,12 @@ public struct ExportQueue: Equatable, Sendable {
 
     /// Footage from an earlier session the user has not decided about.
     public var recovered: [ProtectedClip] {
-        clips.filter { !isFinished($0) && !isUnreadable($0) && needsApproval($0) }
+        clips.filter { !isFinished($0) && !isUnreadable($0) && needsApproval($0) && $0.trigger == .recovered }
+    }
+
+    /// Collision and manual clips that lack segments, or may lack some, and the user has not decided about.
+    public var incomplete: [ProtectedClip] {
+        clips.filter { !isFinished($0) && !isUnreadable($0) && needsApproval($0) && $0.trigger != .recovered }
     }
 
     public var unreadable: [ProtectedClip] {
@@ -88,7 +101,7 @@ public struct ExportQueue: Equatable, Sendable {
     /// The oldest clip that may be exported at `now`.
     public func next(now: Date) -> ProtectedClip? {
         waiting.first { clip in
-            guard !open.contains(clip.id) else { return false }
+            guard !open.contains(clip.id), !clip.files.isEmpty || retrying.contains(clip.id) else { return false }
             guard let attempt = attempts[clip.id] else { return true }
             return attempt.failure == .retryable && attempt.retryDate <= now
         }
@@ -121,6 +134,12 @@ public struct ExportQueue: Equatable, Sendable {
     /// Forgets the failures of a clip because their cause is gone.
     public mutating func reset(_ id: String) { attempts[id] = nil }
 
+    /// The clip was saved, but there is, or will be, more of it. What the user said was about what there was.
+    public mutating func reopen(_ id: String) {
+        attempts[id] = nil
+        approved.remove(id)
+    }
+
     /// Offers every failed clip again right away (the app came to the foreground, or the user tapped Retry).
     /// Unreadable ones stay as they are.
     public mutating func retryNow() {
@@ -135,6 +154,8 @@ public struct ExportQueue: Equatable, Sendable {
     private func isFinished(_ clip: ProtectedClip) -> Bool { finished.contains(clip.id) }
     private func isUnreadable(_ clip: ProtectedClip) -> Bool { attempts[clip.id]?.failure == .unreadable }
     private func needsApproval(_ clip: ProtectedClip) -> Bool {
-        clip.trigger == .recovered && !approved.contains(clip.id)
+        guard !approved.contains(clip.id) else { return false }
+        if clip.trigger == .recovered { return true }
+        return !clip.isComplete && !open.contains(clip.id) && !retrying.contains(clip.id)
     }
 }
