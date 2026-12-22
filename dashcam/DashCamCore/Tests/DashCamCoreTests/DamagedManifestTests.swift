@@ -167,21 +167,59 @@ final class DamagedManifestTests: FootageTestCase {
     }
 
     /// What is left of the clip cannot be played, and its manifest could not be written again.
-    func testSegmentsAreFreeOnceTheClipWasSavedEvenIfItsManifestStaysDamaged() throws {
+    func testSegmentsStayWhileAPartlySavedClipHasNoUsableManifest() throws {
+        for (damage, isDiscarded) in [("{", false), ("{", true), (nil, false), (nil, true)] {
+            let files = try writeSegments(3)
+            var footage = makeFootage()
+            let id = try XCTUnwrap(protect(Array(files[..<2]), in: &footage))
+            try damageManifest(of: id, damage)
+            footage = makeFootage()
+            try footage.recoverSegments(from: loop, now: time(0))
+            footage.approveIncomplete()
+            let clip = try XCTUnwrap(footage.next(now: time(0)))
+            faults.isDiskFull = true
+            XCTAssertThrowsError(try footage.saved([clip.files[0]], of: clip, unreadable: "damaged", now: time(0)))
+            try Data("0".utf8).write(to: clip.files[0]) // as if it could not be deleted
+            for now in [0.0, 29, 30] {
+                XCTAssertNil(footage.next(now: time(now)))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: clip.files[0].path))
+                XCTAssertEqual(try? Data(contentsOf: manifest(of: id)), damage.map { Data($0.utf8) })
+                XCTAssertEqual([footage.unreadableSegments, footage.recoveredSegments], [1, 0])
+                try footage.discardRecovered(now: time(now))
+                XCTAssertEqual(try contents(of: loop), names([files[2]]), "it may belong to the clip")
+            }
+
+            faults.isDiskFull = false
+            if isDiscarded {
+                try footage.discardUnreadable(now: time(30))
+                XCTAssertNil(footage.condition(of: id))
+            } else {
+                XCTAssertEqual(footage.nextRetry, time(90), "the delay grows")
+                XCTAssertNil(footage.next(now: time(90)))
+                XCTAssertEqual(try reloaded(id).savedFiles, names([files[0]]))
+                XCTAssertEqual(footage.unreadableSegments, 1)
+                XCTAssertNil(footage.nextRetry)
+            }
+            XCTAssertEqual(footage.recoveredSegments, 1)
+            XCTAssertEqual(try contents(of: loop), [])
+            try FileManager.default.removeItem(at: protected)
+        }
+    }
+
+    /// The clip's directory is gone when the first of two files is saved, so no manifest can come back.
+    func testSegmentsAreFreeOnceTheDirectoryOfASavedClipIsGone() throws {
         let files = try writeSegments(3)
         var footage = makeFootage()
         let id = try XCTUnwrap(protect(Array(files[..<2]), in: &footage))
         try damageManifest(of: id, "{")
         footage = makeFootage()
         try footage.recoverSegments(from: loop, now: time(0))
-        XCTAssertEqual(footage.recoveredSegments, 0)
         footage.approveIncomplete()
         let clip = try XCTUnwrap(footage.next(now: time(0)))
-        faults.isDiskFull = true
-        XCTAssertThrowsError(try footage.saved([clip.files[0]], of: clip, unreadable: "damaged", now: time(0)))
-        XCTAssertEqual(try Data(contentsOf: manifest(of: id)), Data("{".utf8))
-        XCTAssertEqual(footage.unreadableSegments, 1)
-        XCTAssertEqual(footage.recoveredSegments, 1)
+        try FileManager.default.removeItem(at: clip.directory)
+        try footage.saved([clip.files[0]], of: clip, unreadable: nil, now: time(0))
+        XCTAssertEqual([footage.recoveredSegments, footage.incompleteClips], [1, 1], "the user is told that one is missing")
+        XCTAssertNil(footage.nextRetry)
     }
 
     /// Segments that were kept back because of one clip are not let go when another one is damaged meanwhile.

@@ -131,14 +131,19 @@ into the loop. When the writer is done, the file is deleted at once; the next la
 clip waits for such a segment, and one whose manifest names it does not get it: there it counts as missing. If an earlier
 version has moved it into a clip already, it is deleted there, and stays on the list until the manifest says that it is
 missing. If a clip has no usable manifest, the whole list stays, because that manifest may name any of the segments. That
-includes a clip without one of which nothing is left but a deleted segment whose file cannot be deleted.
+includes a clip without one of which nothing is left but a deleted segment whose file cannot be deleted. It also includes
+a clip of which something was just saved, but whose manifest could not be written, for example on a full disk: the segments
+in the loop's directory stay where they are, too, until there is a manifest again, or nothing is left of the clip. Writing
+it is tried again with a growing delay.
 
 **Nothing of an earlier session is saved before it is in order.** That takes the list of deleted segments and the clip's
 directory: deleted segments are removed from the clip, and it gets those its manifest names. While the list cannot be read,
 or makes no sense, such clips wait, even if the user wants to save them. A damaged list is never replaced by a new one. A
 manifest may be readable again at any time, also while Photos is busy with what there was of the clip: then the clip stays,
 with the segments that were not saved yet. If it names segments nobody knew of, the user decides again about a clip that is
-incomplete; otherwise what the user has said still holds, and the rest is saved without asking.
+incomplete; otherwise what the user has said still holds, and the rest is saved without asking. That includes a segment
+that was in the clip already, even if its writer never said that it was complete. If the manifest is back only when the user
+deletes what cannot be played, the segments it names are looked for first, and saved, or moved later, without *Retry*.
 
 The list is written before anything of a clip is deleted. If that fails, for example on a full disk, the clip stays as it
 is, and the HUD says that it could not be deleted. It still gets a segment that comes late, but it is not saved by itself

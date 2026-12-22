@@ -331,3 +331,81 @@ final class MediaPipelineTests: XCTestCase {
         return (writer, lastSample)
     }
 }
+
+// MARK: - Deleting what cannot be played
+
+/// Nothing else is going on when a manifest is back, right before the user deletes the damaged segment of its clip. It names
+/// one that is still in the loop's directory. Nobody taps Retry. The files here are not real videos.
+extension MediaPipelineTests {
+    @MainActor
+    func testAPendingSegmentIsSavedAtOnceWhenTheDamagedOneIsDeleted() async throws {
+        try await deleteTheDamagedSegment(whenTheOtherIs: "pending", isMovable: true)
+    }
+
+    @MainActor
+    func testAPendingSegmentThatCannotBeMovedIsTriedAgainWhenTheDamagedOneIsDeleted() async throws {
+        try await deleteTheDamagedSegment(whenTheOtherIs: "pending", isMovable: false)
+    }
+
+    @MainActor
+    func testTheUserIsAskedAboutAnUnfinishedSegmentWhenTheDamagedOneIsDeleted() async throws {
+        try await deleteTheDamagedSegment(whenTheOtherIs: "awaited", isMovable: true)
+    }
+
+    @MainActor
+    func testAnUnfinishedSegmentThatCannotBeMovedIsTriedAgainWhenTheDamagedOneIsDeleted() async throws {
+        try await deleteTheDamagedSegment(whenTheOtherIs: "awaited", isMovable: false)
+    }
+
+    private final class Faults: @unchecked Sendable {
+        var isMovingBlocked = false
+    }
+
+    @MainActor
+    private func deleteTheDamagedSegment(whenTheOtherIs key: String, isMovable: Bool) async throws {
+        let directories = try FootageDirectories()
+        defer { directories.remove() }
+        let files = [Segment(), Segment()].map { directories.segments.appendingPathComponent($0.filename) }
+        for file in files { try Data([1]).write(to: file) }
+        let names = files.map(\.lastPathComponent)
+        let (manifest, content) = try makeClip(of: files, lastIs: key, directories)
+        let faults = Faults()
+        var saved: [String] = []
+        let protection = FileProtectionManager(
+            directory: directories.protected, exportDirectory: directories.exports,
+            backoff: RetryBackoff(base: 0.05, cap: 0.05),
+            fileSystem: ClipFileSystem(move: { file, destination in
+                if faults.isMovingBlocked { throw CocoaError(.fileWriteUnknown) }
+                try ClipFileSystem.live.move(file, destination)
+            }),
+            inspect: { $0.lastPathComponent != names[0] },
+            saveToPhotos: { file, _, _ in saved.append(file.lastPathComponent) }
+        )
+        protection.recoverSegments(from: directories.segments)
+        protection.saveIncomplete()
+        await waitUntil { protection.status == FootageStatus(unreadableSegments: 1) }
+        XCTAssertTrue(protection.isIdle)
+
+        faults.isMovingBlocked = !isMovable
+        try content.write(to: manifest)
+        protection.discardUnreadable()
+        XCTAssertEqual(protection.status.isExporting, key == "pending" && isMovable)
+        XCTAssertEqual(protection.isIdle, key == "awaited" && isMovable)
+        if !isMovable {
+            XCTAssertEqual(protection.status.waitingClips, 1)
+            XCTAssertNotNil(protection.status.waitingReason)
+            faults.isMovingBlocked = false
+        }
+        if key == "awaited" {
+            await waitUntil { protection.status == FootageStatus(incompleteClips: 1) && protection.isIdle }
+            XCTAssertEqual(saved, [], "it may not be complete")
+            protection.saveIncomplete()
+        }
+        await waitUntil { protection.status == FootageStatus(unreadableSegments: 1) }
+        XCTAssertEqual(saved, [names[1]])
+        XCTAssertEqual(try protectedNames(directories), [names[0]])
+        protection.discardUnreadable()
+        XCTAssertEqual(protection.status, FootageStatus())
+        XCTAssertEqual(videoFiles(in: directories.root), [])
+    }
+}

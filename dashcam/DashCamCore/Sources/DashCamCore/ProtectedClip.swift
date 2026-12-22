@@ -68,6 +68,13 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
     /// Segments that belong to the clip, but are not here (yet), so nobody has looked at them.
     var filesElsewhere: [String] { (pendingFiles + awaitedFiles).filter { !isHere($0) } }
 
+    /// Whether segments belong to it that `known` does not name, and that are neither saved nor deleted.
+    func namesMore(than known: ProtectedClip, except deleted: Set<String>) -> Bool {
+        expectedFiles.contains {
+            !known.expectedFiles.contains($0) && !savedFiles.contains($0) && !deleted.contains($0)
+        }
+    }
+
     /// Whether there is footage in it, or some may still come, or the user has to be told that some is gone.
     var isWorthKeeping: Bool { !files.isEmpty || isWaiting || !missingFiles.isEmpty }
 

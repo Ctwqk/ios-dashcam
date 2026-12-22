@@ -414,6 +414,21 @@ extension XCTestCase {
         return protection.protect(files.map(ClipPart.file), metadata: metadata, location: nil, isOpen: !isComplete)
     }
 
+    /// A clip with a damaged manifest, and the content that names the last file, which is not in the clip, under `key`.
+    @MainActor
+    func makeClip(of files: [URL], lastIs key: String, _ directories: FootageDirectories) throws -> (URL, Data) {
+        let metadata = ClipMetadata(trigger: .collision, startDate: Date(), segmentCount: files.count, duration: 1)
+        let id = try XCTUnwrap(makeProtection(directories) { _ in }.protect(
+            files.dropLast().map(ClipPart.file) + files.suffix(1).map(ClipPart.awaited),
+            metadata: metadata, location: nil, isOpen: false
+        ))
+        let manifest = directories.protected.appendingPathComponent(id).appendingPathComponent("clip.json")
+        var json = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any])
+        for other in ["pending", "awaited"] { json[other] = other == key ? files.suffix(1).map(\.lastPathComponent) : [] }
+        try Data("{".utf8).write(to: manifest)
+        return (manifest, try JSONSerialization.data(withJSONObject: json))
+    }
+
     func videoFiles(in directory: URL) -> [String] {
         let paths = FileManager.default.enumerator(atPath: directory.path)?.allObjects as? [String] ?? []
         return paths.filter { $0.hasSuffix(".mov") || $0.hasSuffix(".mp4") }.map { ($0 as NSString).lastPathComponent }

@@ -33,8 +33,11 @@ extension ProtectedFootage {
         var isGuessed = false
         /// Whether its manifest was lost or damaged when it was read last.
         var isManifestLost = false
-        /// Whether the user has decided about the clip, or it was saved, since its manifest was lost.
+        /// Whether what there was of the clip is saved since its manifest was lost, and that is on disk: there is a manifest
+        /// again, or the clip's directory is gone.
         var isSettled = false
+        /// Whether something of the clip was saved, but that is not on disk yet. It is tried again.
+        var isUnfinished = false
         /// Whether the manifest knows if the user has tried to delete the clip.
         var isNoted = true
         /// The names of those of its files that turned out not to be playable.
@@ -60,9 +63,21 @@ extension ProtectedFootage {
         /// Whether a part of it is saved, and its manifest is back since it was `known`, and names segments nobody knew of
         /// then. The manifest that is written because a part was saved does not.
         func hasMore(than known: Entry, except deleted: Set<String>) -> Bool {
-            known.isGuessed && !isGuessed && !clip.savedFiles.isEmpty && clip.expectedFiles.contains {
-                !known.clip.expectedFiles.contains($0) && !clip.savedFiles.contains($0) && !deleted.contains($0)
-            }
+            known.isGuessed && !isGuessed && !clip.savedFiles.isEmpty && clip.namesMore(than: known.clip, except: deleted)
+        }
+
+        /// `removal` is what became of deleting the saved files from the store. If that failed, there may be no usable
+        /// manifest yet, so segments elsewhere may still be the clip's.
+        mutating func settle(_ removal: Result<Void, Error>) {
+            if case .success = removal { isSettled = true } else { isSettled = false }
+            isUnfinished = !isSettled
+        }
+
+        /// Tries again to get on disk what was saved, unless its manifest is back by now.
+        mutating func finish(in store: ProtectedClipStore) {
+            guard isUnfinished else { return }
+            let saved = clip.savedFiles.map { clip.directory.appendingPathComponent($0) }
+            settle(Result { try store.remove(saved, from: clip, isGuessed: isGuessed) })
         }
 
         mutating func add(_ parts: [ClipPart]) {
@@ -99,6 +114,7 @@ extension ProtectedFootage {
             isOutdated = false
             isGuessed = isManifestLost
             self.isManifestLost = isManifestLost
+            if !isManifestLost { isUnfinished = false }
         }
 
         /// `found` is the clip as it is on disk, or `nil` if there is no footage in its directory.
@@ -110,7 +126,7 @@ extension ProtectedFootage {
             // Only a manifest that makes sense again proves that this is over.
             guard found != nil else { return }
             self.isManifestLost = isManifestLost
-            if !isManifestLost { isSettled = false }
+            if !isManifestLost { (isSettled, isUnfinished) = (false, false) }
         }
 
         /// Its manifest is back, and may name segments elsewhere, or deleted ones. Nothing there is nobody's, and the clip is
@@ -121,7 +137,16 @@ extension ProtectedFootage {
             isUnresolved = true
             isGuessed = false
             isManifestLost = false
-            isSettled = false
+            (isSettled, isUnfinished) = (false, false)
         }
+    }
+}
+
+extension ProtectedFootage.Entry {
+    /// A clip of an earlier session, as it was found on disk.
+    init(found clip: ProtectedClip, isManifestLost: Bool) {
+        self.init(
+            clip: clip, isFromEarlierSession: true, isUnresolved: true, isGuessed: isManifestLost, isManifestLost: isManifestLost
+        )
     }
 }

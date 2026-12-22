@@ -436,24 +436,34 @@ extension UncertainFootageTests {
         }
     }
 
-    /// Without a manifest, the segments of an earlier version are saved one by one. The user has said so once.
+    /// Without a manifest, the segments of an earlier version are saved one by one. The user has said so once. That still holds
+    /// if the manifest is back before the second one is saved, and names only these two.
     @MainActor
     func testTheRestOfAClipWithoutAManifestNeedsNoSecondDecision() async throws {
-        for (damage, isPlayable) in [("{", true), ("{", false), (nil, true), (nil, false)] {
+        for (damage, isPlayable, isBack) in [
+            ("{", true, false), ("{", false, false), (nil, true, false), (nil, false, false), ("{", true, true), (nil, true, true)
+        ] {
             let directories = try FootageDirectories()
             defer { directories.remove() }
             let names = ["seg_20260319_142355_AB12CD34.mov", "seg_20260319_142455_AB12CD35.mov"]
             let clip = directories.protected.appendingPathComponent("dashcam_collision_20260319_142355")
             try FileManager.default.createDirectory(at: clip, withIntermediateDirectories: true)
             for name in names { try Data([1]).write(to: clip.appendingPathComponent(name)) }
-            if let damage { try Data(damage.utf8).write(to: clip.appendingPathComponent("clip.json")) }
+            let manifest = clip.appendingPathComponent("clip.json")
+            if let damage { try Data(damage.utf8).write(to: manifest) }
+            // The second one was there at an earlier launch already, but its writer never said that it was complete.
+            let content = try JSONSerialization.data(withJSONObject: [
+                "trigger": "collision", "startDate": 0, "files": names, "ordered": false, "awaited": [names[1]], "sealed": true
+            ] as [String: Any])
             var attempts: [String] = []
             let protection = FileProtectionManager(
                 directory: directories.protected, exportDirectory: directories.exports,
                 backoff: RetryBackoff(base: 0.1, cap: 0.1), inspect: { isPlayable || $0.lastPathComponent != names[1] },
                 saveToPhotos: { file, _, _ in
                     attempts.append(file.lastPathComponent)
-                    if attempts.count == 2 { throw FileProtectionManager.SaveError.photosSaveFailed }
+                    guard attempts.count == 2 else { return }
+                    if isBack { try content.write(to: manifest) }
+                    throw FileProtectionManager.SaveError.photosSaveFailed
                 }
             )
             protection.recoverSegments(from: directories.segments)
@@ -463,21 +473,6 @@ extension UncertainFootageTests {
             XCTAssertEqual(attempts, isPlayable ? [names[0], names[1], names[1]] : [names[0]])
             XCTAssertEqual(videoFiles(in: directories.root), isPlayable ? [] : [names[1]])
         }
-    }
-
-    /// A clip with a damaged manifest, and the content that names the last file, which is not in the clip, under `key`.
-    @MainActor
-    private func makeClip(of files: [URL], lastIs key: String, _ directories: FootageDirectories) throws -> (URL, Data) {
-        let metadata = ClipMetadata(trigger: .collision, startDate: Date(), segmentCount: files.count, duration: 1)
-        let id = try XCTUnwrap(makeProtection(directories) { _ in }.protect(
-            files.dropLast().map(ClipPart.file) + files.suffix(1).map(ClipPart.awaited),
-            metadata: metadata, location: nil, isOpen: false
-        ))
-        let manifest = directories.protected.appendingPathComponent(id).appendingPathComponent("clip.json")
-        var json = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any])
-        for other in ["pending", "awaited"] { json[other] = other == key ? files.suffix(1).map(\.lastPathComponent) : [] }
-        try Data("{".utf8).write(to: manifest)
-        return (manifest, try JSONSerialization.data(withJSONObject: json))
     }
 }
 

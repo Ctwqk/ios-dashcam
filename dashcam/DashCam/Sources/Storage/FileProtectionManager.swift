@@ -334,6 +334,8 @@ final class FileProtectionManager: ObservableObject {
             Log.storage.error("could not discard a clip: \(error.localizedDescription)")
         }
         publish()
+        // A manifest that is back may have given a clip more to save, or to move later.
+        exportPending()
     }
 
     private func publish() {

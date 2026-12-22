@@ -210,18 +210,19 @@ public struct ProtectedFootage: Sendable {
         var rest = current
         rest.markSaved(files, accepting: clip.missingFiles)
         entries[clip.id]?.clip = rest
-        entries[clip.id]?.isSettled = true
-        let hasNewFiles = current.files.contains { !clip.files.contains($0) }
+        // One that is here already is nothing new, even if its writer never said that it was complete.
+        let hasMore = current.files.contains { !clip.files.contains($0) } || !rest.filesElsewhere.isEmpty
+            || rest.namesMore(than: clip, except: store.deleted)
         if let message {
             reject(clip.files.filter { !files.contains($0) }, of: clip.id, message: message, now: now)
-        } else if hasNewFiles || rest.isWaiting || (rest.files.isEmpty && rest.isWorthKeeping) {
-            // A late segment joined the clip while it was being saved, or more may come, or something has gone missing that
-            // the user did not know of.
+        } else if hasMore || (rest.files.isEmpty && rest.isWorthKeeping) {
+            // There is, or may be, more of the clip than the user knew of, or that has gone missing.
             queue.reopen(clip.id)
         } else if rest.files.isEmpty {
             queue.succeeded(clip.id)
         }
         let removal = Result { try store.remove(files, from: current, accepting: clip.missingFiles, isGuessed: isGuessed) }
+        entries[clip.id]?.settle(removal)
         reload()
         recoverLeftovers(now: now)
         try removal.get()
@@ -285,8 +286,10 @@ public struct ProtectedFootage: Sendable {
 
     /// Whether there may be more to find out about an earlier session.
     private var needsResolving: Bool {
-        isInaccessible || (leftoverDirectory != nil && entries.values.contains(where: \.isUnresolved))
+        isInaccessible || hasUnfinished || (leftoverDirectory != nil && entries.values.contains(where: \.isUnresolved))
     }
+
+    private var hasUnfinished: Bool { entries.values.contains(where: \.isUnfinished) }
 
     /// Whether there is a clip that can be put in order right now, whatever else cannot be read.
     private var isResolvable: Bool {
@@ -315,6 +318,7 @@ public struct ProtectedFootage: Sendable {
         _ = try? store.adoptLooseFiles()
         let isListRead = leftoverDirectory.map { (try? readDeleted(for: $0)) != nil } ?? false
         store.removeDeleted()
+        for id in entries.keys { entries[id]?.finish(in: store) }
         leftovers.removeAll { store.deleted.contains($0.lastPathComponent) }
         reload()
         if let directory = leftoverDirectory, isListRead {
@@ -337,7 +341,7 @@ public struct ProtectedFootage: Sendable {
                 archive(id, now: now)
             }
         }
-        if !isInaccessible {
+        if !isInaccessible, !hasUnfinished {
             accessFailures = 0
             accessRetry = nil
         } else if isRetry || accessRetry == nil {
@@ -473,11 +477,7 @@ public struct ProtectedFootage: Sendable {
                 if found[id] == nil, let entry = entries[id], !entry.isOpen, !entry.clip.isWorthKeeping { entries[id] = nil }
             }
             for clip in listing.clips where entries[clip.id] == nil {
-                let isManifestLost = listing.unrecorded.contains(clip.id)
-                entries[clip.id] = Entry(
-                    clip: clip, isFromEarlierSession: true, isUnresolved: true,
-                    isGuessed: isManifestLost, isManifestLost: isManifestLost
-                )
+                entries[clip.id] = Entry(found: clip, isManifestLost: listing.unrecorded.contains(clip.id))
             }
         } else {
             isStoreUnreadable = true
