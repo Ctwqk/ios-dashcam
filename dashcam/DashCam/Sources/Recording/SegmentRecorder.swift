@@ -7,7 +7,7 @@ protocol SegmentRecorderDelegate: AnyObject {
     func segmentRecorder(_ recorder: SegmentRecorder, didFailWithError error: Error)
 }
 
-/// Turns the camera's frame stream into back-to-back MP4 segments.
+/// Turns the camera's frame stream into back-to-back segment files.
 ///
 /// Threading: `isRecording`, `currentSegment` and the rotation timer belong to the main
 /// thread. `activeWriter` and `acceptingFrames` belong to `cameraManager.bufferQueue`, the

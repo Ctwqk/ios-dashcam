@@ -2,9 +2,11 @@ import Foundation
 
 /// Describes an exported clip (the merged contents of the buffer) that is saved to Photos.
 public struct ClipMetadata: Equatable, Sendable {
-    public enum Trigger: String, Sendable {
+    public enum Trigger: String, Codable, CaseIterable, Sendable {
         case manual
         case collision
+        /// Left behind by a session that ended without saving or discarding (crash, flat battery, force quit).
+        case recovered
     }
 
     public var trigger: Trigger
@@ -38,6 +40,15 @@ public struct ClipMetadata: Equatable, Sendable {
 
     public func filename(timeZone: TimeZone = .current) -> String {
         SegmentNaming.exportFilename(label: trigger.rawValue, date: startDate, id: id, timeZone: timeZone)
+    }
+
+    /// Name of the directory that holds the clip's segments until it is exported: the file name without extension.
+    public func directoryName(timeZone: TimeZone = .current) -> String {
+        String(filename(timeZone: timeZone).dropLast(SegmentNaming.clipExtension.count + 1))
+    }
+
+    static func trigger(fromDirectoryName name: String) -> Trigger? {
+        Trigger.allCases.first { name.hasPrefix("dashcam_\($0.rawValue)_") }
     }
 }
 

@@ -1,6 +1,7 @@
 import AVFoundation
 import UIKit
 import Combine
+import DashCamCore
 
 /// Tracks app, capture-session and runtime interruptions independently. Recording may
 /// resume only after every interruption has ended and the app is active.
@@ -21,16 +22,24 @@ final class AutoRestartService: ObservableObject {
     private let notificationCenter: NotificationCenter
     private let applicationIsActive: () -> Bool
     private let recoveryDelay: TimeInterval
+    /// Wait longer after each runtime error in a row, so a persistent fault does not restart the camera every second.
+    private let runtimeBackoff: RetryBackoff
+    private var runtimeFailures = 0
+    private var lastRuntimeError = Date.distantPast
+    /// This long without an error after the last retry counts as recovered.
+    private static let stableInterval: TimeInterval = 60
 
     init(
         session: AVCaptureSession,
         notificationCenter: NotificationCenter = .default,
         recoveryDelay: TimeInterval = 0.5,
+        runtimeBackoff: RetryBackoff = RetryBackoff(base: 1, cap: 60),
         applicationIsActive: @escaping () -> Bool = { UIApplication.shared.applicationState == .active }
     ) {
         self.session = session
         self.notificationCenter = notificationCenter
         self.recoveryDelay = recoveryDelay
+        self.runtimeBackoff = runtimeBackoff
         self.applicationIsActive = applicationIsActive
     }
 
@@ -70,7 +79,7 @@ final class AutoRestartService: ObservableObject {
                 self.begin(.runtime, message: "Runtime error: \(error.localizedDescription)")
                 self.runtimeGeneration += 1
                 let generation = self.runtimeGeneration
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + self.nextRuntimeDelay()) { [weak self] in
                     guard let self, self.runtimeGeneration == generation else { return }
                     self.end(.runtime)
                 }
@@ -90,6 +99,16 @@ final class AutoRestartService: ObservableObject {
     func setRecordingActive(_ active: Bool) {
         wasRecordingBeforeInterruption = active
         if !active { cancelRecovery() }
+    }
+
+    private func nextRuntimeDelay(now: Date = Date()) -> TimeInterval {
+        let previousDelay = runtimeBackoff.delay(afterFailures: runtimeFailures)
+        if now.timeIntervalSince(lastRuntimeError) > previousDelay + Self.stableInterval {
+            runtimeFailures = 0
+        }
+        runtimeFailures += 1
+        lastRuntimeError = now
+        return runtimeBackoff.delay(afterFailures: runtimeFailures)
     }
 
     private func handleInterruption(_ reason: AVCaptureSession.InterruptionReason) {

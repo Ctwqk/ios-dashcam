@@ -1,7 +1,7 @@
 import AVFoundation
 import DashCamCore
 
-/// Wraps a single AVAssetWriter to produce one MP4 segment file.
+/// Wraps a single AVAssetWriter to produce one QuickTime segment file.
 /// Each instance is used once: create -> append buffers -> finish -> discard.
 ///
 /// Thread safety: sample buffers are appended from `CameraManager.bufferQueue`, while
@@ -70,7 +70,10 @@ final class SegmentWriter {
             try FileManager.default.removeItem(at: outputURL)
         }
 
-        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
+        // Write the index as the recording goes on instead of only at the end: a segment cut off by a crash or a flat
+        // battery then stays playable up to its last second. Must be set before writing starts.
+        writer.movieFragmentInterval = CMTime(seconds: 1, preferredTimescale: 600)
 
         // --- Video input ---
         let codecType: AVVideoCodecType = config.codec == .hevc ? .hevc : .h264

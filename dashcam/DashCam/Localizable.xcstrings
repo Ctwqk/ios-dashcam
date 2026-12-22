@@ -308,6 +308,166 @@
         }
       }
     },
+    "error.unreadable" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The video files cannot be played"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "视频文件无法播放"
+          }
+        }
+      }
+    },
+    "footage.delete" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除"
+          }
+        }
+      }
+    },
+    "footage.deleteMessage" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "It is not in Photos and cannot be restored."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "该录像不在相册中，删除后无法恢复。"
+          }
+        }
+      }
+    },
+    "footage.deleteTitle" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete this footage?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除这些录像？"
+          }
+        }
+      }
+    },
+    "footage.keep" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保留"
+          }
+        }
+      }
+    },
+    "footage.recovered %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Footage from an earlier session: %lld segments"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上次未正常结束的录像：%lld 段"
+          }
+        }
+      }
+    },
+    "footage.retry" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retry"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重试"
+          }
+        }
+      }
+    },
+    "footage.saving %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saving to Photos: %lld clips"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在保存到相册：%lld 个视频"
+          }
+        }
+      }
+    },
+    "footage.unreadable %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Footage that cannot be played: %lld segments"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法播放的录像：%lld 段"
+          }
+        }
+      }
+    },
+    "footage.waiting %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protected, not in Photos yet: %lld clips"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保护，尚未存入相册：%lld 个视频"
+          }
+        }
+      }
+    },
     "GB free" : {
 
     },
@@ -402,13 +562,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "On collision: saves buffer to Photos, recording continues"
+            "value" : "On collision: protects the buffer, then saves it to Photos; recording continues"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "检测到碰撞时，将缓冲区视频副本保存到相册，录制不中断"
+            "value" : "检测到碰撞时，先保护缓冲区视频，再保存到相册，录制不中断"
           }
         }
       }
@@ -418,7 +578,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Manual save: saves all footage to Photos, clears buffer"
+            "value" : "Manual save: moves all footage out of the buffer and saves it to Photos"
           }
         },
         "zh-Hans" : {

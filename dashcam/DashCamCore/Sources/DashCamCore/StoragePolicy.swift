@@ -1,19 +1,6 @@
 import Foundation
 
-/// A file in one of the app's storage directories, reduced to what the policy needs.
-public struct StoredFile: Equatable, Sendable {
-    public var name: String
-    public var modificationDate: Date
-    public var size: Int64
-
-    public init(name: String, modificationDate: Date, size: Int64) {
-        self.name = name
-        self.modificationDate = modificationDate
-        self.size = size
-    }
-}
-
-/// Free-space thresholds and cleanup decisions for the on-disk loop buffer.
+/// Free-space thresholds for the on-disk loop buffer.
 public struct StoragePolicy: Equatable, Sendable {
     /// Below this the HUD shows a low-storage warning.
     public var lowStorageThresholdBytes: Int64
@@ -59,23 +46,5 @@ public struct StoragePolicy: Equatable, Sendable {
         let toDrop = Int((shortfall / averageSegmentBytes).rounded(.up))
         let allowed = max(min(minimumSegments, configured), currentCount - toDrop)
         return min(configured, allowed)
-    }
-
-    /// Segment files that are no longer referenced by the buffer and are safe to delete.
-    ///
-    /// Only files that look like segments (see `SegmentNaming`) and are not tracked are
-    /// returned. Files modified at or after `cutoff` are kept: they may belong to a
-    /// recording that started in the current session.
-    public func orphanedSegmentFiles(
-        in files: [StoredFile],
-        trackedFilenames: Set<String>,
-        cutoff: Date,
-        timeZone: TimeZone = .current
-    ) -> [StoredFile] {
-        files.filter { file in
-            SegmentNaming.isSegmentFilename(file.name, timeZone: timeZone)
-                && !trackedFilenames.contains(file.name)
-                && file.modificationDate < cutoff
-        }
     }
 }

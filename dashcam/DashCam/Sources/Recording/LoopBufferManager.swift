@@ -1,25 +1,19 @@
 import Foundation
 import Combine
+import CoreLocation
 import DashCamCore
 
 /// Owns the on-disk side of the rolling buffer: it records which segment files exist,
-/// deletes the ones that fall off the loop, and hands out export snapshots.
+/// deletes the ones that fall off the loop, and moves them into protected storage on a save.
 ///
 /// All eviction decisions are made by `LoopBuffer` / `StoragePolicy` in DashCamCore.
 /// Every method must be called on the main thread; file deletion happens on a
-/// background queue.
+/// background queue. Segments of an earlier session are not touched here: they are recovered by
+/// `FileProtectionManager` before recording starts.
 final class LoopBufferManager: ObservableObject {
     static var segmentsDirectory: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         return docs.appendingPathComponent("dashcam/segments")
-    }
-
-    /// A consistent snapshot of the buffer taken for saving to Photos. The files in it are
-    /// protected from deletion until `endExport(_:clearBuffer:)` is called.
-    struct ExportRequest {
-        let segmentIDs: [UUID]
-        let fileURLs: [URL]
-        let metadata: ClipMetadata
     }
 
     @Published private(set) var segments: [Segment] = []
@@ -44,10 +38,7 @@ final class LoopBufferManager: ObservableObject {
         self.directory = directory
         self.storagePolicy = storagePolicy
 
-        let launchDate = Date()
-        ioQueue.async { [weak self] in
-            self?.prepareDirectory(launchDate: launchDate)
-        }
+        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
     // MARK: - Loop
@@ -83,25 +74,41 @@ final class LoopBufferManager: ObservableObject {
         publish()
     }
 
-    // MARK: - Export
+    // MARK: - Protect
 
-    /// Snapshots the segments that currently exist on disk and protects them from deletion.
-    func beginExport(trigger: ClipMetadata.Trigger) -> ExportRequest? {
+    /// Moves every finished segment out of the loop and into protected storage, so that nothing the loop does from now
+    /// on can delete it. With `clip`, the segments are added to that clip. Returns the clip they are in, or `nil`
+    /// if none could be moved.
+    ///
+    /// The files are renamed, not copied, so this is fast enough for the main thread and works on a full disk.
+    @discardableResult
+    func protectSegments(
+        trigger: ClipMetadata.Trigger,
+        location: CLLocation?,
+        addingTo clip: ProtectedClip? = nil,
+        in protection: FileProtectionManager
+    ) -> ProtectedClip? {
         let available = buffer.segments.filter { fileManager.fileExists(atPath: url(for: $0).path) }
         guard let metadata = ClipMetadata.make(trigger: trigger, segments: available) else { return nil }
-        let ids = available.map(\.id)
-        buffer.hold(ids)
-        return ExportRequest(segmentIDs: ids, fileURLs: available.map(url(for:)), metadata: metadata)
-    }
 
-    /// Releases an export snapshot. After a successful manual save, only that snapshot
-    /// is removed; a new recording may already have added more footage to the loop.
-    func endExport(_ request: ExportRequest, clearBuffer: Bool) {
-        if clearBuffer {
-            delete(buffer.remove(request.segmentIDs))
+        let result = protection.protect(
+            available.map(url(for:)), metadata: metadata, location: location, addingTo: clip
+        )
+        let unmoved = Set(result.unmoved.map(\.lastPathComponent))
+        let moved = available.filter { !unmoved.contains($0.filename) }.map(\.id)
+        // Their files are no longer here, so there is nothing to delete.
+        buffer.remove(moved)
+        buffer.release(moved)
+
+        // A file that could not be moved stays in the loop's directory, but the loop must not delete it. The next
+        // save tries again, and otherwise it is recovered at the next launch.
+        let stuck = available.filter { unmoved.contains($0.filename) }.map(\.id)
+        if !stuck.isEmpty {
+            Log.storage.error("\(stuck.count) segment(s) could not be moved to protected storage")
+            buffer.hold(stuck)
         }
-        delete(buffer.release(request.segmentIDs))
         publish()
+        return result.clip
     }
 
     // MARK: - Private
@@ -122,37 +129,6 @@ final class LoopBufferManager: ObservableObject {
             for url in urls {
                 try? fileManager.removeItem(at: url)
             }
-        }
-    }
-
-    /// Creates the directory and removes segment files left behind by an earlier session
-    /// (crash, force quit, failed save). They are not part of this session's buffer, so
-    /// without this they would occupy disk space forever.
-    private func prepareDirectory(launchDate: Date) {
-        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-
-        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
-        guard let urls = try? fileManager.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles]
-        ) else { return }
-
-        let files = urls.map { url -> StoredFile in
-            let values = try? url.resourceValues(forKeys: Set(keys))
-            return StoredFile(
-                name: url.lastPathComponent,
-                modificationDate: values?.contentModificationDate ?? .distantPast,
-                size: Int64(values?.fileSize ?? 0)
-            )
-        }
-
-        let orphans = storagePolicy.orphanedSegmentFiles(in: files, trackedFilenames: [], cutoff: launchDate)
-        for orphan in orphans {
-            try? fileManager.removeItem(at: directory.appendingPathComponent(orphan.name))
-        }
-        if !orphans.isEmpty {
-            Log.storage.notice("removed \(orphans.count) leftover segment file(s) from a previous session")
         }
     }
 }

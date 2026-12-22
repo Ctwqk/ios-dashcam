@@ -1,4 +1,5 @@
 import AVFoundation
+import DashCamCore
 import UIKit
 import XCTest
 
@@ -122,6 +123,29 @@ final class InterruptionTests: XCTestCase {
         let error = NSError(domain: AVFoundationErrorDomain, code: AVError.mediaServicesWereReset.rawValue)
         center.post(name: .AVCaptureSessionRuntimeError, object: session, userInfo: [AVCaptureSessionErrorKey: error])
         await fulfillment(of: [stopped], timeout: 1)
+        service.stopObserving()
+    }
+
+    func testRepeatedRuntimeErrorsWaitLongerBeforeEachRestart() async {
+        let center = NotificationCenter()
+        let session = AVCaptureSession()
+        let service = AutoRestartService(
+            session: session, notificationCenter: center, recoveryDelay: 0,
+            runtimeBackoff: RetryBackoff(base: 0.1, cap: 0.4), applicationIsActive: { true }
+        )
+        service.startObserving()
+        service.setRecordingActive(true)
+        let error = NSError(domain: AVFoundationErrorDomain, code: AVError.mediaServicesWereReset.rawValue)
+        for minimumDelay in [0.1, 0.2, 0.4, 0.4] {
+            let restarted = expectation(description: "restarted after \(minimumDelay) s")
+            service.onShouldRestart = { restarted.fulfill() }
+            let start = Date()
+            center.post(
+                name: .AVCaptureSessionRuntimeError, object: session, userInfo: [AVCaptureSessionErrorKey: error]
+            )
+            await fulfillment(of: [restarted], timeout: 5)
+            XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), minimumDelay)
+        }
         service.stopObserving()
     }
 

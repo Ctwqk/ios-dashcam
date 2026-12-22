@@ -55,38 +55,4 @@ final class StoragePolicyTests: XCTestCase {
         let allowed = policy.allowedSegments(configuredMax: 1, currentCount: 1, bufferBytes: 100, freeBytes: 0)
         XCTAssertEqual(allowed, 1)
     }
-
-    // MARK: - Orphan cleanup
-
-    func testOnlyUntrackedOldSegmentFilesAreOrphans() {
-        let cutoff = referenceDate
-        let old = referenceDate.addingTimeInterval(-3_600)
-        let recent = referenceDate.addingTimeInterval(5)
-
-        let id = UUID()
-        let tracked = Segment(startTime: old, id: id, timeZone: utc)
-        let orphan = Segment(startTime: old, timeZone: utc)
-        let fresh = Segment(startTime: recent, timeZone: utc)
-
-        let files = [
-            StoredFile(name: tracked.filename, modificationDate: old, size: 10),
-            StoredFile(name: orphan.filename, modificationDate: old, size: 10),
-            StoredFile(name: fresh.filename, modificationDate: recent, size: 10),
-            StoredFile(name: "notes.txt", modificationDate: old, size: 10),
-            StoredFile(name: "merged_AB12CD34.mp4", modificationDate: old, size: 10)
-        ]
-
-        let result = policy.orphanedSegmentFiles(
-            in: files,
-            trackedFilenames: [tracked.filename],
-            cutoff: cutoff,
-            timeZone: utc
-        )
-
-        XCTAssertEqual(result.map(\.name), [orphan.filename])
-    }
-
-    func testNothingIsOrphanedInAnEmptyDirectory() {
-        XCTAssertTrue(policy.orphanedSegmentFiles(in: [], trackedFilenames: [], cutoff: referenceDate).isEmpty)
-    }
 }

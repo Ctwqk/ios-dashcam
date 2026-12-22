@@ -6,7 +6,7 @@ final class NamingAndMetadataTests: XCTestCase {
 
     func testSegmentFilenameFormat() {
         let name = SegmentNaming.segmentFilename(startTime: referenceDate, id: fixedID, timeZone: utc)
-        XCTAssertEqual(name, "seg_20260319_142355_AB12CD34.mp4")
+        XCTAssertEqual(name, "seg_20260319_142355_AB12CD34.mov")
     }
 
     func testSegmentFilenameRoundTrips() throws {
@@ -19,7 +19,7 @@ final class NamingAndMetadataTests: XCTestCase {
     func testFilenameDependsOnTheTimeZone() {
         let tokyo = TimeZone(identifier: "Asia/Tokyo")!
         let name = SegmentNaming.segmentFilename(startTime: referenceDate, id: fixedID, timeZone: tokyo)
-        XCTAssertEqual(name, "seg_20260319_232355_AB12CD34.mp4")
+        XCTAssertEqual(name, "seg_20260319_232355_AB12CD34.mov")
     }
 
     func testFilenameIgnoresTheUsersCalendar() {
@@ -34,11 +34,25 @@ final class NamingAndMetadataTests: XCTestCase {
         XCTAssertNotEqual(first.filename, second.filename)
     }
 
+    func testParsingAcceptsSegmentsOfThisAndEarlierVersions() {
+        for name in ["seg_20260319_142355_AB12CD34.mov", "seg_20260319_142355_AB12CD34.mp4"] {
+            XCTAssertEqual(SegmentNaming.parseSegmentFilename(name, timeZone: utc)?.startTime, referenceDate, name)
+        }
+    }
+
+    func testClipDirectoryNameTellsTheTrigger() {
+        for trigger in ClipMetadata.Trigger.allCases {
+            let name = ClipMetadata(trigger: trigger, startDate: referenceDate, segmentCount: 1, duration: 0).directoryName()
+            XCTAssertEqual(ClipMetadata.trigger(fromDirectoryName: name), trigger)
+        }
+        XCTAssertNil(ClipMetadata.trigger(fromDirectoryName: "exports"))
+    }
+
     func testParsingRejectsForeignFilenames() {
         let rejected = [
             "",
             "notes.txt",
-            "seg_20260319_142355_AB12CD34.mov",
+            "seg_20260319_142355_AB12CD34.avi",
             "seg_20260319_142355.mp4",
             "seg_20260319_142355_XYZ12345.mp4",
             "seg_20260319_142355_AB12CD3.mp4",
@@ -53,7 +67,7 @@ final class NamingAndMetadataTests: XCTestCase {
 
     func testSegmentInitUsesTheNamingScheme() {
         let segment = Segment(startTime: referenceDate, id: fixedID, timeZone: utc)
-        XCTAssertEqual(segment.filename, "seg_20260319_142355_AB12CD34.mp4")
+        XCTAssertEqual(segment.filename, "seg_20260319_142355_AB12CD34.mov")
         XCTAssertNil(segment.endTime)
         XCTAssertFalse(segment.isProtected)
         XCTAssertNil(segment.duration)
