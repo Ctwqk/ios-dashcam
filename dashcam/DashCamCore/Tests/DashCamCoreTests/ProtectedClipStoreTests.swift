@@ -153,6 +153,7 @@ final class ProtectedClipStoreTests: XCTestCase {
         XCTAssertEqual(try clip.files.map { try String(contentsOf: $0, encoding: .utf8) }, ["a", "b"])
         XCTAssertEqual(try names(in: loop), ["notes.txt"])
         XCTAssertEqual(try clips(), [clip])
+        XCTAssertFalse(store.inRecordingOrder(clip.files).isCertain, "that is only a guess")
     }
 
     func testLaunchNeverDeletesFootage() throws {

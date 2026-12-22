@@ -38,7 +38,7 @@ final class IncompleteFootageTests: FootageTestCase {
         var footage = makeFootage()
         let files = try writeSegments(1)
         let id = try XCTUnwrap(footage.protect(
-            [.file(files[0]), .awaited("seg_impact.mov")], metadata: metadata(), location: nil, now: time(0)
+            [.file(files[0]), .awaited(recording("seg_impact.mov"))], metadata: metadata(), location: nil, now: time(0)
         ))
         faults.isDiskFull = true
         footage.add([.lost("seg_impact.mov")], to: id, now: time(0))
@@ -88,10 +88,9 @@ final class IncompleteFootageTests: FootageTestCase {
 
     func testAnAppKilledBeforeTheImpactSegmentCameDoesNotSaveTheRestAsTheWhole() throws {
         let files = try writeSegments(3)
-        let impact = files[2].lastPathComponent
         var footage = makeFootage()
         let id = try XCTUnwrap(footage.protect(
-            [.file(files[0]), .file(files[1]), .awaited(impact)],
+            [.file(files[0]), .file(files[1]), .awaited(files[2])],
             metadata: metadata(), location: nil, isOpen: true, now: time(0)
         ))
 
@@ -109,7 +108,7 @@ final class IncompleteFootageTests: FootageTestCase {
     func testTheLastSegmentStaysTheLastWhenTheManifestIsLost() throws {
         for damage in ["{", nil] {
             let files = try writeSegments(3)
-            // By name, or by time stamp, the order would be another one.
+            // By time stamp, the order would be another one.
             for (index, file) in files.enumerated() {
                 try FileManager.default.setAttributes([.modificationDate: time(-Double(index))], ofItemAtPath: file.path)
             }
@@ -155,7 +154,7 @@ final class IncompleteFootageTests: FootageTestCase {
         footage = makeFootage()
         XCTAssertNil(footage.next(now: .distantFuture))
         XCTAssertEqual(footage.incompleteClips, 1)
-        try footage.discardIncomplete()
+        try footage.discardIncomplete(now: time(0))
         XCTAssertEqual(try contents(of: protected), [])
     }
 
@@ -222,7 +221,7 @@ final class IncompleteFootageTests: FootageTestCase {
         var footage = makeFootage()
         let files = try writeSegments(4)
         let id = try XCTUnwrap(footage.protect(
-            [.file(files[0]), .awaited(files[1].lastPathComponent), .awaited(files[2].lastPathComponent)],
+            [.file(files[0]), .awaited(files[1]), .awaited(files[2])],
             metadata: metadata(), location: nil, isOpen: true, now: time(0)
         ))
         XCTAssertEqual(footage.incompleteClips, 0, "still being recorded")
@@ -242,7 +241,7 @@ final class IncompleteFootageTests: FootageTestCase {
         let files = try writeSegments(2)
         let late = files[1].lastPathComponent
         let id = try XCTUnwrap(footage.protect(
-            [.file(files[0]), .awaited(late)], metadata: metadata(), location: nil, now: time(0)
+            [.file(files[0]), .awaited(files[1])], metadata: metadata(), location: nil, now: time(0)
         ))
         footage.approveIncomplete()
         let first = try XCTUnwrap(footage.next(now: time(0)))
@@ -256,11 +255,24 @@ final class IncompleteFootageTests: FootageTestCase {
         XCTAssertEqual(try contents(of: protected), [])
     }
 
+    func testALateSegmentIsNotHeldBackByADamagedOne() throws {
+        var footage = makeFootage()
+        let files = try writeSegments(3)
+        let id = try XCTUnwrap(footage.protect(
+            [.file(files[0]), .file(files[1]), .awaited(files[2])], metadata: metadata(), location: nil, now: time(0)
+        ))
+        footage.approveIncomplete()
+        let first = try XCTUnwrap(footage.next(now: time(0)))
+        footage.add([.file(files[2])], to: id, now: time(0))
+        try footage.saved([first.files[0]], of: first, unreadable: "damaged", now: time(0))
+        XCTAssertEqual(footage.next(now: time(0)).map { names($0.files) }, names(Array(files[1...])))
+    }
+
     func testAClipSavedWithoutALateSegmentKeepsWaitingForIt() throws {
         var footage = makeFootage()
         let files = try writeSegments(2)
         let id = try XCTUnwrap(footage.protect(
-            [.file(files[0]), .awaited(files[1].lastPathComponent)], metadata: metadata(), location: nil, now: time(0)
+            [.file(files[0]), .awaited(files[1])], metadata: metadata(), location: nil, now: time(0)
         ))
         footage.approveIncomplete()
         let first = try XCTUnwrap(footage.next(now: time(0)))
@@ -276,18 +288,19 @@ final class IncompleteFootageTests: FootageTestCase {
         var footage = makeFootage()
         let files = try writeSegments(2)
         let id = try XCTUnwrap(footage.protect(
-            [.awaited("seg_impact.mov")], metadata: metadata(), location: nil, isOpen: true, now: time(0)
+            [.awaited(recording("seg_impact.mov"))], metadata: metadata(), location: nil, isOpen: true, now: time(0)
         ))
         // Nothing is in the clip now, but it must remember what it lost.
         footage.add([.lost("seg_impact.mov")], to: id, now: time(0))
-        footage.add([.file(files[0]), .awaited("seg_empty.mov")], to: id, now: time(0))
+        footage.add([.file(files[0]), .awaited(recording("seg_empty.mov"))], to: id, now: time(0))
         footage.add([.empty("seg_empty.mov")], to: id, now: time(0))
         footage.release(id, now: time(0))
         XCTAssertEqual(footage.condition(of: id), .incomplete)
         XCTAssertEqual(try reloaded(id).missingFiles, ["seg_impact.mov"])
 
         let empty = try XCTUnwrap(footage.protect(
-            [.file(files[1]), .awaited("seg_empty.mov")], metadata: metadata(startingAt: 60), location: nil, now: time(0)
+            [.file(files[1]), .awaited(recording("seg_empty.mov"))],
+            metadata: metadata(startingAt: 60), location: nil, now: time(0)
         ))
         footage.add([.empty("seg_empty.mov")], to: empty, now: time(0))
         XCTAssertEqual(footage.condition(of: empty), .complete, "nothing was recorded, so nothing is missing")
@@ -296,7 +309,7 @@ final class IncompleteFootageTests: FootageTestCase {
     func testAClipOfWhichNothingCameIsDropped() throws {
         var footage = makeFootage()
         let id = try XCTUnwrap(footage.protect(
-            [.awaited("seg_a.mov")], metadata: metadata(), location: nil, isOpen: true, now: time(0)
+            [.awaited(recording("seg_a.mov"))], metadata: metadata(), location: nil, isOpen: true, now: time(0)
         ))
         footage.add([.lost("seg_a.mov")], to: id, now: time(0))
         footage.release(id, now: time(0))

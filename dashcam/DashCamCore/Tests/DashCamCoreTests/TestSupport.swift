@@ -11,7 +11,7 @@ func makeSegment(
     duration: TimeInterval? = 60,
     id: UUID = UUID()
 ) -> Segment {
-    var segment = Segment(startTime: referenceDate.addingTimeInterval(offset), id: id, timeZone: utc)
+    var segment = Segment(startTime: referenceDate.addingTimeInterval(offset), id: id)
     if let duration {
         segment.endTime = segment.startTime.addingTimeInterval(duration)
     }

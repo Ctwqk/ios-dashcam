@@ -162,7 +162,7 @@ final class ProtectedFootageTests: FootageTestCase {
         let files = try writeSegments(3)
         faults.unmovable = [files[1].lastPathComponent]
         protect(Array(files[..<2]), in: &footage)
-        try footage.discardFailed()
+        try footage.discardFailed(now: time(0))
 
         XCTAssertEqual(footage.waitingClips, 0)
         XCTAssertEqual(try contents(of: protected), [])

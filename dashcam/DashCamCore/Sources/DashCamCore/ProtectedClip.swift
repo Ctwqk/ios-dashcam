@@ -36,10 +36,16 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
     public let location: ClipLocation?
     /// Segment files that are here, in playback order.
     public internal(set) var files: [URL]
-    /// Names of all segments that belong to the clip, in playback order: here, pending, missing or saved already.
+    /// Names of all segments that belong to the clip, in playback order: here, pending, awaited, missing or saved already.
     public internal(set) var expectedFiles: [String]
-    /// Expected segments that are not here yet: still being recorded, or they could not be moved so far.
+    /// Whether `expectedFiles` is known to be in playback order. If not, the segments must not be merged.
+    public internal(set) var hasKnownOrder: Bool
+    /// Expected segments that are still in the loop's directory, because they could not be moved so far.
     public internal(set) var pendingFiles: [String]
+    /// Expected segments whose writer has not said (yet) that the file is complete. After a relaunch no writer ever will.
+    /// What it left behind may be playable, and is moved here like the others, but the end is missing. So the segment stays
+    /// in this list, and the clip never counts as complete.
+    public internal(set) var awaitedFiles: [String]
     /// Expected segments that are gone for good. Never forgotten, so that the rest does not pass for the whole clip.
     public internal(set) var missingFiles: [String]
     /// Segments that are in Photos already.
@@ -49,10 +55,15 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
     public internal(set) var isSealed: Bool
 
     /// Whether nothing is missing. Only such a clip may be saved without asking the user.
-    public var isComplete: Bool { isSealed && pendingFiles.isEmpty && missingFiles.isEmpty }
+    public var isComplete: Bool { isSealed && hasEverything }
+
+    var hasEverything: Bool { !isWaiting && missingFiles.isEmpty }
+
+    /// Whether more footage may still come.
+    var isWaiting: Bool { !pendingFiles.isEmpty || !awaitedFiles.isEmpty }
 
     /// Whether there is footage in it, or some may still come.
-    var isWorthKeeping: Bool { !files.isEmpty || !pendingFiles.isEmpty }
+    var isWorthKeeping: Bool { !files.isEmpty || isWaiting }
 
     public init(
         id: String,
@@ -62,7 +73,9 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
         location: ClipLocation?,
         files: [URL],
         expectedFiles: [String]? = nil,
+        hasKnownOrder: Bool = true,
         pendingFiles: [String] = [],
+        awaitedFiles: [String] = [],
         missingFiles: [String] = [],
         savedFiles: [String] = [],
         isSealed: Bool = true
@@ -74,32 +87,51 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
         self.location = location
         self.files = files
         self.expectedFiles = expectedFiles ?? files.map(\.lastPathComponent) + pendingFiles
+        self.hasKnownOrder = hasKnownOrder
         self.pendingFiles = pendingFiles
+        self.awaitedFiles = awaitedFiles
         self.missingFiles = missingFiles
         self.savedFiles = savedFiles
         self.isSealed = isSealed
     }
 
+    /// When the recording of one of its files began, as far as its name tells.
+    public func startDate(of file: URL) -> Date {
+        SegmentNaming.parseSegmentFilename(file.lastPathComponent)?.startTime ?? startDate
+    }
+
     // MARK: - Segments
 
-    /// The segment belongs to the clip, and is on its way. One that is listed already keeps its place.
+    /// The segment belongs to the clip, and is to be moved here. One that is listed already keeps its place.
     mutating func expect(_ name: String) {
-        if !expectedFiles.contains(name) { expectedFiles.append(name) }
-        missingFiles.removeAll { $0 == name }
-        if !pendingFiles.contains(name), !files.contains(where: { $0.lastPathComponent == name }) { pendingFiles.append(name) }
+        list(name)
+        if !pendingFiles.contains(name), !isHere(name) { pendingFiles.append(name) }
+    }
+
+    /// The segment belongs to the clip, but its writer is not done with it.
+    mutating func awaitWriter(of name: String) {
+        list(name)
+        if !awaitedFiles.contains(name) { awaitedFiles.append(name) }
+    }
+
+    /// The writer of the segment says that the file is complete.
+    mutating func confirm(_ name: String) {
+        awaitedFiles.removeAll { $0 == name }
     }
 
     /// The segment belongs to the clip, but there will never be a file.
     mutating func miss(_ name: String) {
-        expect(name)
-        guard pendingFiles.contains(name) else { return }
+        confirm(name)
+        list(name)
+        guard !isHere(name), !savedFiles.contains(name) else { return }
         pendingFiles.removeAll { $0 == name }
         missingFiles.append(name)
     }
 
     /// Nothing was recorded into the segment, so nothing is missing without it.
     mutating func forget(_ name: String) {
-        guard pendingFiles.contains(name) else { return }
+        confirm(name)
+        guard !isHere(name), !savedFiles.contains(name), !missingFiles.contains(name) else { return }
         pendingFiles.removeAll { $0 == name }
         expectedFiles.removeAll { $0 == name }
     }
@@ -107,32 +139,61 @@ public struct ProtectedClip: Identifiable, Equatable, Sendable {
     /// The files are in Photos, and can be deleted.
     mutating func markSaved(_ saved: [URL]) {
         files.removeAll(where: saved.contains)
-        savedFiles += saved.map(\.lastPathComponent).filter { !savedFiles.contains($0) }
+        let names = saved.map(\.lastPathComponent)
+        awaitedFiles.removeAll(where: names.contains)
+        savedFiles += names.filter { !savedFiles.contains($0) }
     }
 
-    /// Takes over what was found in the directory. Files that were not expected come last. One that was expected there
-    /// but is neither found nor known to be saved has gone missing.
+    /// Files were found that nobody knew of, so nobody knows whether that is all, either. Unless the names tell, their place
+    /// is unknown as well.
+    mutating func adopt(_ names: [String]) {
+        let strangers = names.filter { !expectedFiles.contains($0) }
+        guard !strangers.isEmpty else { return }
+        isSealed = false
+        expectedFiles += strangers
+        if let order = SegmentNaming.recordingOrder(of: expectedFiles) {
+            expectedFiles = order
+        } else if expectedFiles.count > 1 {
+            hasKnownOrder = false
+        }
+    }
+
+    /// Takes over what was found in the directory. One that was expected there but is neither found nor known to be saved
+    /// has gone missing.
     mutating func update(found: [URL]) {
         let found = found.filter { !savedFiles.contains($0.lastPathComponent) }
-        let listed = expectedFiles.compactMap { name in found.first { $0.lastPathComponent == name } }
-        files = listed + found.filter { !listed.contains($0) }
+        adopt(found.map(\.lastPathComponent))
+        files = expectedFiles.compactMap { name in found.first { $0.lastPathComponent == name } }
         let names = Set(files.map(\.lastPathComponent))
-        expectedFiles += files.map(\.lastPathComponent).filter { !expectedFiles.contains($0) }
         pendingFiles.removeAll(where: names.contains)
         missingFiles.removeAll(where: names.contains)
-        let accountedFor = names.union(pendingFiles).union(missingFiles).union(savedFiles)
+        let accountedFor = names.union(pendingFiles).union(awaitedFiles).union(missingFiles).union(savedFiles)
         missingFiles += expectedFiles.filter { !accountedFor.contains($0) }
     }
+
+    private mutating func list(_ name: String) {
+        if !expectedFiles.contains(name) { expectedFiles.append(name) }
+        missingFiles.removeAll { $0 == name }
+    }
+
+    private func isHere(_ name: String) -> Bool { files.contains { $0.lastPathComponent == name } }
 }
 
 /// A segment that belongs to a clip, when it is handed over to `ProtectedFootage`.
 public enum ClipPart: Equatable, Sendable {
     /// Finished, and still in the loop's directory.
     case file(URL)
-    /// Still being recorded or finished by the writer. It is reported as something else later.
-    case awaited(String)
+    /// Still being recorded or finished by the writer, into this file. It is reported as something else later.
+    case awaited(URL)
     /// Its writer failed: there is no file.
     case lost(String)
     /// It ended before anything was recorded into it.
     case empty(String)
+
+    var filename: String {
+        switch self {
+        case .file(let file), .awaited(let file): return file.lastPathComponent
+        case .lost(let name), .empty(let name): return name
+        }
+    }
 }

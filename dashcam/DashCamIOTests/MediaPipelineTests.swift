@@ -156,7 +156,8 @@ final class MediaPipelineTests: XCTestCase {
     func testWriterProducesPlayableVideoAndRejectsAppendAfterFinish() async throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let (writer, sample) = try await writeSegment(in: directory)
+        let (writer, last) = try await writeSegment(in: directory)
+        let sample = try XCTUnwrap(last)
         let asset = AVURLAsset(url: writer.outputURL)
         let tracks = try await asset.loadTracks(withMediaType: .video)
         XCTAssertEqual(tracks.count, 1)
@@ -164,6 +165,48 @@ final class MediaPipelineTests: XCTestCase {
         XCTAssertGreaterThan(duration.seconds, 0)
         XCTAssertFalse(writer.appendVideoBuffer(sample))
         XCTAssertFalse(writer.hasFailed)
+    }
+
+    /// Whether something is missing depends on what the writer says, and not on whether the file can be found.
+    @MainActor
+    func testOnlyAWriterThatNeverGotAFrameLeavesNothing() async throws {
+        // One that is finished already gives the same answer again.
+        for (frames, isFinished) in [(0, false), (0, true), (6, true)] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let protection = makeProtection(directories) { _ in }
+            let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments)
+            _ = try addSegments(1, to: loop, in: directories)
+            let writer = try await writeSegment(in: directories.segments, frames: frames, finish: isFinished).0
+            loop.handle(.started(writer.segment))
+            loop.beginClip(.collision, location: nil, in: protection)
+            try? FileManager.default.removeItem(at: writer.outputURL)
+            loop.handle(SegmentEvent(await finish(writer), of: writer.segment))
+            let clip = try XCTUnwrap(loop.endClip(.collision))
+            XCTAssertEqual(protection.condition(of: clip), frames == 0 ? .complete : .incomplete, "\(frames) frames")
+            XCTAssertEqual(try protectedClips(directories).first?.missingFiles, frames == 0 ? [] : [writer.segment.filename])
+        }
+    }
+
+    @MainActor
+    func testASegmentInADirectoryThatCannotBeReadIsNotEmpty() async throws {
+        let directories = try FootageDirectories()
+        defer { directories.remove() }
+        var saved = 0
+        let protection = makeProtection(directories) { _ in saved += 1 }
+        let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments)
+        let writer = try await writeSegment(in: directories.segments).0
+        loop.handle(.started(writer.segment))
+        loop.beginClip(.collision, location: nil, in: protection)
+        let path = directories.segments.path
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: path)
+        loop.handle(SegmentEvent(await finish(writer), of: writer.segment))
+        let clip = try XCTUnwrap(loop.endClip(.collision))
+        XCTAssertEqual(protection.condition(of: clip), .retrying)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+        protection.retryExports()
+        await waitUntil { protection.status == FootageStatus() }
+        XCTAssertEqual(saved, 1)
     }
 
     func testMergeIncludesBothSilentSegments() async throws {
@@ -204,11 +247,17 @@ final class MediaPipelineTests: XCTestCase {
 
     // MARK: - Helpers
 
+    private func finish(_ writer: SegmentWriter) async -> Result<SegmentWriter.Outcome, Error> {
+        await withCheckedContinuation { continuation in
+            writer.finish { continuation.resume(returning: $0) }
+        }
+    }
+
     private func writeSegment(
         in directory: URL,
         frames: Int = 6,
         finish: Bool = true
-    ) async throws -> (SegmentWriter, CMSampleBuffer) {
+    ) async throws -> (SegmentWriter, CMSampleBuffer?) {
         var pixelBuffer: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(
             kCFAllocatorDefault, 1280, 720, kCVPixelFormatType_32BGRA, nil, &pixelBuffer
@@ -250,10 +299,8 @@ final class MediaPipelineTests: XCTestCase {
             lastSample = buffer
         }
         if finish {
-            let _: Segment = try await withCheckedThrowingContinuation { continuation in
-                writer.finish { continuation.resume(with: $0) }
-            }
+            _ = try await self.finish(writer).get()
         }
-        return (writer, try XCTUnwrap(lastSample))
+        return (writer, lastSample)
     }
 }

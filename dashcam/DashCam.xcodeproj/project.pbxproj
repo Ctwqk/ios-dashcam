@@ -15,6 +15,7 @@
 		9C43FBE42F67E9E700D15C2D /* LoopBufferManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43FBE32F67E9E700D15C2D /* LoopBufferManager.swift */; };
 		9C43FBE62F67EA0100D15C2D /* CollisionDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43FBE52F67EA0100D15C2D /* CollisionDetector.swift */; };
 		9C43FBE82F67EA0200D15C2D /* FileProtectionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43FBE72F67EA0200D15C2D /* FileProtectionManager.swift */; };
+		E1000000000000000000004F /* FootageStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000004D /* FootageStatus.swift */; };
 		9C43FBEA2F67EA0300D15C2D /* StorageManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43FBE92F67EA0300D15C2D /* StorageManager.swift */; };
 		9C43FBEC2F67EA1F00D15C2D /* AutoRestartService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43FBEB2F67EA1F00D15C2D /* AutoRestartService.swift */; };
 		9C43FBEE2F67EA2000D15C2D /* SpeedTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43FBED2F67EA2000D15C2D /* SpeedTracker.swift */; };
@@ -30,10 +31,12 @@
 		E10000000000000000000014 /* AutoRestartService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43FBEB2F67EA1F00D15C2D /* AutoRestartService.swift */; };
 		E10000000000000000000015 /* SegmentWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43FBDF2F67E9BC00D15C2D /* SegmentWriter.swift */; };
 		E10000000000000000000016 /* FileProtectionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43FBE72F67EA0200D15C2D /* FileProtectionManager.swift */; };
+		E1000000000000000000004E /* FootageStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000004D /* FootageStatus.swift */; };
 		E10000000000000000000017 /* Logging.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000002 /* Logging.swift */; };
 		E10000000000000000000018 /* InterruptionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000000A /* InterruptionTests.swift */; };
 		E10000000000000000000019 /* MediaPipelineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000000B /* MediaPipelineTests.swift */; };
 		E10000000000000000000029 /* FootageProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000002B /* FootageProtectionTests.swift */; };
+		E10000000000000000000039 /* UncertainFootageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1000000000000000000003B /* UncertainFootageTests.swift */; };
 		E1000000000000000000001E /* DashCamCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000012 /* DashCamCore */; };
 		E1000000000000000000001F /* LoopBufferManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43FBE32F67E9E700D15C2D /* LoopBufferManager.swift */; };
 /* End PBXBuildFile section */
@@ -47,6 +50,7 @@
 		9C43FBE32F67E9E700D15C2D /* LoopBufferManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoopBufferManager.swift; sourceTree = "<group>"; };
 		9C43FBE52F67EA0100D15C2D /* CollisionDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollisionDetector.swift; sourceTree = "<group>"; };
 		9C43FBE72F67EA0200D15C2D /* FileProtectionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileProtectionManager.swift; sourceTree = "<group>"; };
+		E1000000000000000000004D /* FootageStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FootageStatus.swift; sourceTree = "<group>"; };
 		9C43FBE92F67EA0300D15C2D /* StorageManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageManager.swift; sourceTree = "<group>"; };
 		9C43FBEB2F67EA1F00D15C2D /* AutoRestartService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoRestartService.swift; sourceTree = "<group>"; };
 		9C43FBED2F67EA2000D15C2D /* SpeedTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeedTracker.swift; sourceTree = "<group>"; };
@@ -63,6 +67,7 @@
 		E1000000000000000000000A /* InterruptionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InterruptionTests.swift; sourceTree = "<group>"; };
 		E1000000000000000000000B /* MediaPipelineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPipelineTests.swift; sourceTree = "<group>"; };
 		E1000000000000000000002B /* FootageProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FootageProtectionTests.swift; sourceTree = "<group>"; };
+		E1000000000000000000003B /* UncertainFootageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UncertainFootageTests.swift; sourceTree = "<group>"; };
 		E10000000000000000000001 /* DashCamIOTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = DashCamIOTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -159,6 +164,7 @@
 			isa = PBXGroup;
 			children = (
 				9C43FBE72F67EA0200D15C2D /* FileProtectionManager.swift */,
+				E1000000000000000000004D /* FootageStatus.swift */,
 				9C43FBE92F67EA0300D15C2D /* StorageManager.swift */,
 			);
 			path = Storage;
@@ -203,7 +209,7 @@
 		};
 		E10000000000000000000002 /* DashCamIOTests */ = {
             isa = PBXGroup;
-            children = (E1000000000000000000000A, E1000000000000000000000B, E1000000000000000000002B);
+            children = (E1000000000000000000000A, E1000000000000000000000B, E1000000000000000000002B, E1000000000000000000003B);
             path = DashCamIOTests;
             sourceTree = "<group>";
         };
@@ -308,6 +314,7 @@
 				9C43FBE22F67E9E600D15C2D /* SegmentRecorder.swift in Sources */,
 				9C43FBF62F67EA8100D15C2D /* DashcamView.swift in Sources */,
 				9C43FBE82F67EA0200D15C2D /* FileProtectionManager.swift in Sources */,
+				E1000000000000000000004F /* FootageStatus.swift in Sources */,
 				9C43FBE02F67E9BC00D15C2D /* SegmentWriter.swift in Sources */,
 				9C43FBEA2F67EA0300D15C2D /* StorageManager.swift in Sources */,
 				9C43FBF22F67EA5900D15C2D /* CameraPreviewView.swift in Sources */,
@@ -323,10 +330,12 @@
                 E10000000000000000000014 /* AutoRestartService.swift in Sources */,
                 E10000000000000000000015 /* SegmentWriter.swift in Sources */,
                 E10000000000000000000016 /* FileProtectionManager.swift in Sources */,
+                E1000000000000000000004E /* FootageStatus.swift in Sources */,
                 E10000000000000000000017 /* Logging.swift in Sources */,
                 E10000000000000000000018 /* InterruptionTests.swift in Sources */,
                 E10000000000000000000019 /* MediaPipelineTests.swift in Sources */,
                 E10000000000000000000029 /* FootageProtectionTests.swift in Sources */,
+                E10000000000000000000039 /* UncertainFootageTests.swift in Sources */,
                 E1000000000000000000001F /* LoopBufferManager.swift in Sources */,
             );
             runOnlyForDeploymentPostprocessing = 0;

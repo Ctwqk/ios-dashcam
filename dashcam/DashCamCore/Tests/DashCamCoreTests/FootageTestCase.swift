@@ -7,6 +7,8 @@ class FootageTestCase: XCTestCase {
     final class Faults: @unchecked Sendable {
         var unmovable: Set<String> = []
         var unlistable: Set<String> = []
+        /// Decides about each listing of a directory, for one that cannot be read for a while only.
+        var refusesToList: (String) -> Bool = { _ in false }
         var isDiskFull = false
         /// The disk is full after this many manifests.
         var writesUntilFull = Int.max
@@ -48,7 +50,8 @@ class FootageTestCase: XCTestCase {
         let faults = faults
         let store = ProtectedClipStore(directory: protected, fileSystem: ClipFileSystem(
             contents: { url in
-                if faults.unlistable.contains(url.lastPathComponent) { throw CocoaError(.fileReadUnknown) }
+                let name = url.lastPathComponent
+                if faults.unlistable.contains(name) || faults.refusesToList(name) { throw CocoaError(.fileReadUnknown) }
                 return try ClipFileSystem.live.contents(url)
             },
             move: { file, destination in
@@ -90,6 +93,9 @@ class FootageTestCase: XCTestCase {
             return url
         }
     }
+
+    /// A file that a writer has not finished, or not even begun.
+    func recording(_ name: String) -> URL { loop.appendingPathComponent(name) }
 
     func names(_ files: [URL]) -> [String] { files.map(\.lastPathComponent) }
 

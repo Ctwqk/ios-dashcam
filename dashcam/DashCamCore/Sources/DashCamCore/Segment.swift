@@ -14,9 +14,9 @@ public struct Segment: Identifiable, Codable, Equatable, Sendable {
     }
 
     /// A new segment that starts at `startTime`; the file name is derived from it.
-    public init(startTime: Date = Date(), id: UUID = UUID(), timeZone: TimeZone = .current) {
+    public init(startTime: Date = Date(), id: UUID = UUID()) {
         self.id = id
-        self.filename = SegmentNaming.segmentFilename(startTime: startTime, id: id, timeZone: timeZone)
+        self.filename = SegmentNaming.segmentFilename(startTime: startTime, id: id)
         self.startTime = startTime
         self.endTime = nil
         self.isProtected = false

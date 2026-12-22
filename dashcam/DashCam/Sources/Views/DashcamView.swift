@@ -378,7 +378,9 @@ private struct FootageStatusView: View {
             if footage.incompleteClips > 0 {
                 row(Text("footage.incomplete \(footage.incompleteClips)")) {
                     if isIdle {
-                        Button("footage.saveAnyway") { viewModel.saveIncompleteFootage() }
+                        if footage.incompleteClips > footage.emptyClips {
+                            Button("footage.saveAnyway") { viewModel.saveIncompleteFootage() }
+                        }
                         discardButton(.incomplete)
                     }
                 }

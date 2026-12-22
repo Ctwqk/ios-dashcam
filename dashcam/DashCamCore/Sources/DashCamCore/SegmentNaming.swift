@@ -12,28 +12,45 @@ public enum SegmentNaming {
     /// Merged clips, as saved to Photos.
     public static let clipExtension = "mp4"
 
-    private static func makeFormatter(timeZone: TimeZone) -> DateFormatter {
+    private static let utc = TimeZone(secondsFromGMT: 0)!
+
+    private static func makeFormatter(timeZone: TimeZone, format: String = "yyyyMMdd_HHmmss") -> DateFormatter {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        formatter.dateFormat = format
         formatter.isLenient = false
         return formatter
     }
 
-    /// `seg_20260319_142355_AB12CD34.mov`
-    public static func segmentFilename(
-        startTime: Date,
-        id: UUID,
-        timeZone: TimeZone = .current
-    ) -> String {
-        let stamp = makeFormatter(timeZone: timeZone).string(from: startTime)
+    /// `seg_20260319_142355123Z_AB12CD34.mov`
+    ///
+    /// The start of the recording in UTC, to the millisecond. If all else is lost, the names still tell the order of the
+    /// segments, whatever time zones the drive went through and in whatever order their writers finished.
+    public static func segmentFilename(startTime: Date, id: UUID) -> String {
+        let stamp = makeFormatter(timeZone: utc, format: exactFormat).string(from: startTime)
         return "\(segmentPrefix)\(stamp)_\(shortID(id)).\(segmentExtension)"
     }
 
-    /// Extracts the start time and short id from a name produced by `segmentFilename` (now or by an
-    /// earlier version).
+    private static let exactFormat = "yyyyMMdd_HHmmssSSS'Z'"
+
+    /// The names in the order their segments were started in. `nil` if the names alone do not tell: earlier versions wrote
+    /// the local time, which jumps when a drive crosses into another time zone.
+    public static func recordingOrder(of filenames: [String]) -> [String]? {
+        let starts = filenames.compactMap { name in
+            isExact(name) ? parseSegmentFilename(name).map { (name: name, start: $0.startTime) } : nil
+        }
+        guard starts.count == filenames.count, Set(starts.map(\.start)).count == starts.count else { return nil }
+        return starts.sorted { $0.start < $1.start }.map(\.name)
+    }
+
+    private static func isExact(_ filename: String) -> Bool {
+        filename.split(separator: "_").dropFirst(2).first?.hasSuffix("Z") == true
+    }
+
+    /// Extracts the start time and short id from a name produced by `segmentFilename`, now or by an
+    /// earlier version. `timeZone` is only for the latter, whose names are in local time.
     public static func parseSegmentFilename(
         _ filename: String,
         timeZone: TimeZone = .current
@@ -47,9 +64,10 @@ public enum SegmentNaming {
         let parts = stem.split(separator: "_", omittingEmptySubsequences: false)
         guard parts.count == 3, parts[2].count == 8,
               parts[2].allSatisfy({ $0.isHexDigit }) else { return nil }
-        guard let date = makeFormatter(timeZone: timeZone).date(from: "\(parts[0])_\(parts[1])") else {
-            return nil
-        }
+        let formatter = isExact(filename)
+            ? makeFormatter(timeZone: utc, format: exactFormat)
+            : makeFormatter(timeZone: timeZone)
+        guard let date = formatter.date(from: "\(parts[0])_\(parts[1])") else { return nil }
         return (date, String(parts[2]))
     }
 

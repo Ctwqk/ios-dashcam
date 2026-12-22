@@ -344,34 +344,9 @@ final class FootageProtectionTests: XCTestCase {
     private final class Faults: @unchecked Sendable {
         var unmovable: Set<String> = []
     }
-
-    @MainActor
-    private func finish(_ segment: Segment, in loop: LoopBufferManager, _ directories: FootageDirectories) throws {
-        try Data([1]).write(to: directories.segments.appendingPathComponent(segment.filename))
-        loop.handle(.finished(segment))
-    }
-
-    /// Finishes `count` segments (not playable) and returns their file names.
-    @MainActor
-    private func addSegments(_ count: Int, to loop: LoopBufferManager, in directories: FootageDirectories) throws -> [String] {
-        try (0..<count).map { _ in
-            let segment = Segment()
-            try Data([1]).write(to: directories.segments.appendingPathComponent(segment.filename))
-            loop.handle(.finished(segment))
-            return segment.filename
-        }
-    }
-
-    private func protectedClips(_ directories: FootageDirectories) throws -> [ProtectedClip] {
-        try ProtectedClipStore(directory: directories.protected).list().clips
-    }
-
-    private func protectedNames(_ directories: FootageDirectories) throws -> [String] {
-        try protectedClips(directories).flatMap(\.files).map(\.lastPathComponent)
-    }
 }
 
-// MARK: - Shared with MediaPipelineTests
+// MARK: - Shared with the other tests
 
 /// The app's directories, somewhere temporary.
 struct FootageDirectories {
@@ -392,6 +367,31 @@ struct FootageDirectories {
 }
 
 extension XCTestCase {
+    @MainActor
+    func finish(_ segment: Segment, in loop: LoopBufferManager, _ directories: FootageDirectories) throws {
+        try Data([1]).write(to: directories.segments.appendingPathComponent(segment.filename))
+        loop.handle(.finished(segment))
+    }
+
+    /// Finishes `count` segments (not playable) and returns their file names.
+    @MainActor
+    func addSegments(_ count: Int, to loop: LoopBufferManager, in directories: FootageDirectories) throws -> [String] {
+        try (0..<count).map { _ in
+            let segment = Segment()
+            try Data([1]).write(to: directories.segments.appendingPathComponent(segment.filename))
+            loop.handle(.finished(segment))
+            return segment.filename
+        }
+    }
+
+    func protectedClips(_ directories: FootageDirectories) throws -> [ProtectedClip] {
+        try ProtectedClipStore(directory: directories.protected).list().clips
+    }
+
+    func protectedNames(_ directories: FootageDirectories) throws -> [String] {
+        try protectedClips(directories).flatMap(\.files).map(\.lastPathComponent)
+    }
+
     /// Saves to `save` instead of Photos, which would need a permission.
     @MainActor
     func makeProtection(

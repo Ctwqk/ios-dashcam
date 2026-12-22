@@ -62,7 +62,8 @@ public struct ProtectedClipStore: Sendable {
         public var clips: [ProtectedClip]
         /// Clips whose directory could not be read just now.
         public var unreadable: [String]
-        /// Those of `clips` that have no usable manifest. Their files are in the order they were recorded in.
+        /// Those of `clips` that have no usable manifest. Nobody knows which segments elsewhere belong to them, and only
+        /// `ProtectedClip.hasKnownOrder` tells whether their files are in the order they were recorded in.
         public var unrecorded: [String]
     }
 
@@ -70,9 +71,13 @@ public struct ProtectedClipStore: Sendable {
         var trigger: ClipMetadata.Trigger
         var startDate: Date
         var location: ClipLocation?
-        /// All file names in playback order, including the pending and the missing ones.
+        /// All file names in playback order, including the pending, the awaited and the missing ones.
         var files: [String]
+        /// Whether that order is certain. Not in manifests written by older versions, which got it from the recorder.
+        var ordered: Bool?
         var pending: [String]?
+        /// Those that no writer has confirmed. Older versions put them under `pending`, together with finished ones.
+        var awaited: [String]?
         var missing: [String]?
         var saved: [String]?
         /// Whether `files` is the full list. Not in manifests written by older versions, which did not know.
@@ -102,16 +107,31 @@ public struct ProtectedClipStore: Sendable {
         }
     }
 
-    /// Video files directly in `directory`, in recording order.
-    ///
-    /// The modification time (when the last frames were written) decides, because the local time in the file name jumps
-    /// when a drive crosses into another time zone.
+    /// Video files directly in `directory`, in recording order as far as that can be told.
     public func videoFiles(in directory: URL) throws -> [URL] {
-        try fileSystem.contents(directory)
-            .filter { Self.videoExtensions.contains($0.pathExtension.lowercased()) }
-            .map { (url: $0, modified: modificationDate(of: $0)) }
+        inRecordingOrder(
+            try fileSystem.contents(directory).filter { Self.videoExtensions.contains($0.pathExtension.lowercased()) }
+        ).files
+    }
+
+    /// The files in the order they were recorded in, and whether that is certain.
+    ///
+    /// The names tell, unless they are from an earlier version: those are in local time, which jumps when a drive crosses
+    /// into another time zone. The modification time is no proof either, because a slow writer may finish after the next
+    /// one. Only if both agree is there no doubt; otherwise the files are in the order in which they were finished.
+    func inRecordingOrder(_ files: [URL]) -> (files: [URL], isCertain: Bool) {
+        guard files.count > 1 else { return (files, true) }
+        if let names = SegmentNaming.recordingOrder(of: files.map(\.lastPathComponent)) {
+            return (names.compactMap { name in files.first { $0.lastPathComponent == name } }, true)
+        }
+        let finished = files.map { (url: $0, modified: modificationDate(of: $0)) }
             .sorted { ($0.modified, $0.url.lastPathComponent) < ($1.modified, $1.url.lastPathComponent) }
-            .map(\.url)
+        let isCertain = zip(finished, finished.dropFirst()).allSatisfy { earlier, later in
+            guard let start = SegmentNaming.parseSegmentFilename(earlier.url.lastPathComponent)?.startTime,
+                  let next = SegmentNaming.parseSegmentFilename(later.url.lastPathComponent)?.startTime else { return false }
+            return start < next && earlier.modified < later.modified
+        }
+        return (finished.map(\.url), isCertain)
     }
 
     /// Video files directly in the store are merged clips from app versions that kept them there while saving. They may
@@ -162,13 +182,8 @@ public struct ProtectedClipStore: Sendable {
     /// without losing the order, the pending or the missing segments.
     public func add(_ files: [URL], to clip: ProtectedClip) -> ProtectResult {
         var clip = clip
-        // Something the caller does not know was there before the new files. Whether that is everything is anyone's guess.
-        let strangers = ((try? videoFiles(in: clip.directory)) ?? []).map(\.lastPathComponent)
-            .filter { !clip.expectedFiles.contains($0) }
-        if !strangers.isEmpty {
-            clip.expectedFiles += strangers
-            clip.isSealed = false
-        }
+        // Something the caller does not know was there before the new files.
+        clip.adopt(((try? videoFiles(in: clip.directory)) ?? []).map(\.lastPathComponent))
         for file in files { clip.expect(file.lastPathComponent) }
         guard clip.isWorthKeeping else { return ProtectResult(clip: dropped(clip), unmoved: [], isRecorded: true) }
         do {
@@ -201,7 +216,7 @@ public struct ProtectedClipStore: Sendable {
         for file in files where fileManager.fileExists(atPath: file.path) {
             try fileManager.removeItem(at: file)
         }
-        if try clip.pendingFiles.isEmpty && holdsNoFootage(clip.directory) {
+        if try !clip.isWaiting && holdsNoFootage(clip.directory) {
             removeManifestAndDirectory(clip.directory)
         } else {
             try record.get()
@@ -261,7 +276,8 @@ public struct ProtectedClipStore: Sendable {
     private func write(_ clip: ProtectedClip) throws {
         let manifest = Manifest(
             trigger: clip.trigger, startDate: clip.startDate, location: clip.location, files: clip.expectedFiles,
-            pending: clip.pendingFiles, missing: clip.missingFiles, saved: clip.savedFiles, sealed: clip.isSealed
+            ordered: clip.hasKnownOrder, pending: clip.pendingFiles, awaited: clip.awaitedFiles, missing: clip.missingFiles,
+            saved: clip.savedFiles, sealed: clip.isSealed
         )
         try fileSystem.write(
             JSONEncoder().encode(manifest), clip.directory.appendingPathComponent(Self.manifestName)
@@ -278,22 +294,24 @@ public struct ProtectedClipStore: Sendable {
 
     /// `nil` if there is no footage in the directory and none is expected; throws if that cannot be told.
     private func load(_ clipDirectory: URL, manifest: Manifest?) throws -> ProtectedClip? {
-        let found = try videoFiles(in: clipDirectory)
+        let found = inRecordingOrder(try videoFiles(in: clipDirectory))
         let name = clipDirectory.lastPathComponent
         var clip = ProtectedClip(
             id: name,
             directory: clipDirectory,
             trigger: manifest?.trigger ?? ClipMetadata.trigger(fromDirectoryName: name) ?? .recovered,
-            startDate: manifest?.startDate ?? found.first.map(startDate(of:)) ?? .distantPast,
+            startDate: manifest?.startDate ?? found.files.map(startDate(of:)).min() ?? .distantPast,
             location: manifest?.location,
             files: [],
-            expectedFiles: manifest?.files ?? [],
+            expectedFiles: manifest?.files ?? found.files.map(\.lastPathComponent),
+            hasKnownOrder: manifest.map { $0.ordered ?? true } ?? found.isCertain,
             pendingFiles: manifest?.pending ?? [],
+            awaitedFiles: manifest?.awaited ?? manifest?.pending ?? [],
             missingFiles: manifest?.missing ?? [],
             savedFiles: manifest?.saved ?? [],
             isSealed: manifest?.sealed ?? false
         )
-        clip.update(found: found)
+        clip.update(found: found.files)
         return clip.isWorthKeeping ? clip : nil
     }
 
@@ -304,7 +322,8 @@ public struct ProtectedClipStore: Sendable {
             let file = clipDirectory.appendingPathComponent(name)
             if fileManager.fileExists(atPath: file.path) { try fileManager.removeItem(at: file) }
         }
-        guard manifest?.pending?.isEmpty ?? true, try holdsNoFootage(clipDirectory) else { return }
+        guard (manifest?.pending ?? []).isEmpty, (manifest?.awaited ?? []).isEmpty, try holdsNoFootage(clipDirectory)
+        else { return }
         removeManifestAndDirectory(clipDirectory)
     }
 
@@ -335,7 +354,7 @@ public struct ProtectedClipStore: Sendable {
     /// For footage that nothing is known about, except the files themselves.
     func recoveredMetadata(of files: [URL]) -> ClipMetadata {
         ClipMetadata(
-            trigger: .recovered, startDate: files.first.map(startDate(of:)) ?? .distantPast,
+            trigger: .recovered, startDate: files.map(startDate(of:)).min() ?? .distantPast,
             segmentCount: files.count, duration: 0
         )
     }

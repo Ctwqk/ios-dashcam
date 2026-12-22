@@ -91,6 +91,30 @@ final class ExportQueueTests: XCTestCase {
         XCTAssertEqual(queue.incomplete.map(\.id), ["a"])
     }
 
+    func testAClipOfWhichNothingIsHereCannotBeApproved() {
+        var never = clip("a")
+        never.awaitedFiles = ["seg_never.mov"]
+        never.files = []
+        var rest = clip("b")
+        rest.missingFiles = ["seg_gone.mov"]
+        var queue = makeQueue([never, rest])
+        XCTAssertEqual(queue.savableIncomplete.map(\.id), ["b"])
+        queue.approveIncomplete()
+        XCTAssertEqual(queue.waiting.map(\.id), ["b"], "it would wait forever")
+        XCTAssertEqual(queue.incomplete.map(\.id), ["a"], "so that it can still be deleted")
+        never.files = [never.directory.appendingPathComponent("seg_late.mov")]
+        queue.update([never, rest])
+        XCTAssertEqual(queue.incomplete.map(\.id), ["a"], "nobody has said anything about the late one")
+        never.files = []
+
+        // The approval of one that has lost its files since is of no use, either.
+        rest.files = []
+        queue.update([never, rest])
+        XCTAssertEqual(queue.incomplete.map(\.id), ["a", "b"])
+        XCTAssertTrue(queue.savableIncomplete.isEmpty)
+        XCTAssertTrue(queue.waiting.isEmpty)
+    }
+
     func testAClipThatIsBeingPutInOrderNeedsNoDecision() {
         var lacking = clip("a")
         lacking.pendingFiles = ["seg_later.mov"]

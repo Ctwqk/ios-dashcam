@@ -31,7 +31,7 @@ final class SegmentRecorder: ObservableObject {
     /// The currently active writer accepting new sample buffers.
     private var activeWriter: SegmentWriter?
     private var acceptingFrames = false
-    private let finalizations = OrderedCompletionQueue<Result<Segment, Error>>()
+    private let finalizations = OrderedCompletionQueue<Result<SegmentWriter.Outcome, Error>>()
     /// After a writer failure, wait before trying again so a persistent problem
     /// (for example a full disk) cannot spin at the frame rate.
     private var nextWriterAttempt = Date.distantPast
@@ -202,7 +202,8 @@ final class SegmentRecorder: ObservableObject {
     private func finish(_ writer: SegmentWriter) {
         let ticket = finalizations.enqueue { [weak self] result in
             DispatchQueue.main.async {
-                self?.deliver(result, from: writer)
+                guard let self else { return }
+                self.delegate?.segmentRecorder(self, didReport: SegmentEvent(result, of: writer.segment))
             }
         }
         cameraManager.bufferQueue.asyncAfter(deadline: .now() + Self.finalizationTimeout) { [weak self] in
@@ -217,16 +218,6 @@ final class SegmentRecorder: ObservableObject {
     }
 
     // MARK: - Main thread
-
-    private func deliver(_ result: Result<Segment, Error>, from writer: SegmentWriter) {
-        switch result {
-        case .success(let segment):
-            let hasFile = FileManager.default.fileExists(atPath: writer.outputURL.path)
-            delegate?.segmentRecorder(self, didReport: hasFile ? .finished(segment) : .empty(segment))
-        case .failure(let error):
-            delegate?.segmentRecorder(self, didReport: .lost(writer.segment, error))
-        }
-    }
 
     private func scheduleRotationTimer() {
         segmentTimer?.invalidate()

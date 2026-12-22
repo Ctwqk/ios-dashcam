@@ -7,13 +7,22 @@ import DashCamCore
 /// later, however long that takes.
 enum SegmentEvent {
     case started(Segment)
-    /// The file is complete.
+    /// The file is complete. If it cannot be found all the same, footage is missing.
     case finished(Segment)
     /// There is no file, although something was, or should have been, recorded. Also if the writer could not even be
     /// created; then the segment never started.
     case lost(Segment, Error)
     /// It ended before the first frame. There is no file, and nothing is missing.
     case empty(Segment)
+
+    /// What the writer of `segment` says in the end.
+    init(_ result: Result<SegmentWriter.Outcome, Error>, of segment: Segment) {
+        switch result {
+        case .success(.recorded(let closed)): self = .finished(closed)
+        case .success(.empty(let closed)): self = .empty(closed)
+        case .failure(let error): self = .lost(segment, error)
+        }
+    }
 }
 
 /// Owns the on-disk side of the rolling buffer: it records which segment files exist,
@@ -48,7 +57,8 @@ final class LoopBufferManager: ObservableObject {
     /// Unfinished segments the user has discarded, by file name.
     private var unwanted: Set<String> = []
 
-    /// The clips that unfinished segments belong to, by file name. The clip may have ended long before the segment comes.
+    /// The clips that unfinished segments belong to, by file name. The clip may have ended, or been deleted by the user,
+    /// long before the segment comes.
     private struct Claim {
         let clip: String
         let protection: FileProtectionManager
@@ -95,19 +105,33 @@ final class LoopBufferManager: ObservableObject {
             gap = nil
             unfinished.append(segment)
         case .finished(let segment):
-            unfinished.removeAll { $0.id == segment.id }
-            addSegment(segment)
+            close(segment, with: addSegment)
         case .lost(let segment, _):
-            unfinished.removeAll { $0.id == segment.id }
-            loseSegment(segment)
+            close(segment, with: loseSegment)
         case .empty(let segment):
-            unfinished.removeAll { $0.id == segment.id }
-            resolveClaim(on: segment, as: .empty(segment.filename))
+            close(segment) { resolveClaim(on: $0, as: .empty($0.filename)) }
         }
     }
 
+    /// Whatever the writer has to say about a segment the user has deleted, its file goes, and nothing is missing.
+    private func close(_ segment: Segment, with report: (Segment) -> Void) {
+        unfinished.removeAll { $0.id == segment.id }
+        if isUnwanted(segment) {
+            delete([segment])
+        } else {
+            report(segment)
+        }
+    }
+
+    /// Whether the user has deleted the loop or the clip that the segment belongs to.
+    private func isUnwanted(_ segment: Segment) -> Bool {
+        if unwanted.remove(segment.filename) != nil { return true }
+        guard let claim = claims[segment.filename], claim.protection.condition(of: claim.clip) == nil else { return false }
+        claims[segment.filename] = nil
+        return true
+    }
+
     private func addSegment(_ segment: Segment) {
-        guard unwanted.remove(segment.filename) == nil else { return delete([segment]) }
         newestFinished = max(newestFinished, segment.startTime)
         if let gap, gap.startTime < segment.startTime { self.gap = nil }
         guard !resolveClaim(on: segment, as: .file(url(for: segment))) else { return }
@@ -126,7 +150,7 @@ final class LoopBufferManager: ObservableObject {
         lost.append(segment)
     }
 
-    /// Tells the clip that waits for the segment. Returns `false` if there is none (any more).
+    /// Tells the clip that waits for the segment. Returns `false` if there is none.
     @discardableResult
     private func resolveClaim(on segment: Segment, as part: ClipPart) -> Bool {
         guard let claim = claims.removeValue(forKey: segment.filename),
@@ -205,7 +229,7 @@ final class LoopBufferManager: ObservableObject {
         lost.removeAll { $0.startTime <= date }
 
         var parts = buffer.removeAll().map { (segment: $0, part: ClipPart.file(url(for: $0))) }
-        parts += awaited.map { ($0, .awaited($0.filename)) }
+        parts += awaited.map { ($0, .awaited(url(for: $0))) }
         parts += missing.map { ($0, .lost($0.filename)) }
         parts.sort { $0.segment.startTime < $1.segment.startTime }
         guard let metadata = ClipMetadata.make(trigger: clip.trigger, segments: parts.map(\.segment)) else { return }

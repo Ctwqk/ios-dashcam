@@ -5,50 +5,11 @@ import CoreLocation
 import Combine
 import DashCamCore
 
-/// Footage outside the loop that still needs the app or the user to do something. Empty when all is in Photos.
-struct FootageStatus: Equatable {
-    /// Collision and manual clips not in Photos yet, including failed ones.
-    var waitingClips = 0
-    var isExporting = false
-    /// Why the last attempt failed, while a failed clip is waiting.
-    var waitingReason: String?
-    /// Collision and manual clips of which segments are missing, or may be; the user decides whether to save the rest.
-    var incompleteClips = 0
-    /// Segments left behind by an earlier session; the user decides whether to save them.
-    var recoveredSegments = 0
-    /// Segments that cannot be played.
-    var unreadableSegments = 0
-    /// Whether there may be more, but it cannot be read at the moment.
-    var isInaccessible = false
-}
-
-/// What an attempt to save a clip led to.
-struct ExportReport {
-    let trigger: ClipMetadata.Trigger
-    /// 0 if it failed. The reason is then part of `FootageStatus`, which does not disappear by itself.
-    let savedSegments: Int
-    /// Whether what is in Photos is less than what was, or should have been, recorded.
-    let isPartial: Bool
-
-    /// What to tell the user. Never says just "saved" if that is not all.
-    var message: String? {
-        guard savedSegments > 0 else { return nil }
-        let format: String
-        if isPartial {
-            format = NSLocalizedString("status.savedPartly %lld", comment: "")
-        } else if trigger == .collision {
-            format = NSLocalizedString("status.collisionSavedCount %lld", comment: "")
-        } else {
-            format = NSLocalizedString("status.savedCount %lld", comment: "")
-        }
-        return String(format: format, savedSegments)
-    }
-}
-
 /// Keeps protected footage safe and gets it into the Photos library.
 ///
 /// Protecting comes first and only renames files (`ProtectedClipStore`). Saving comes later: the clip is merged into a
-/// temporary file, handed to Photos, and only then are its segments deleted. Whatever fails, the clip
+/// temporary file, handed to Photos, and only then are its segments deleted. If nobody knows the order of its segments, each
+/// of them becomes a video of its own instead of a merged one that may jump back and forth. Whatever fails, the clip
 /// stays on disk and is tried again: after a growing delay, when the app comes to the foreground, on request, and at
 /// the next launch. A crash between saving and deleting can produce a duplicate in Photos, never a loss.
 ///
@@ -91,9 +52,11 @@ final class FileProtectionManager: ObservableObject {
         }
     }
 
-    private struct SavedFiles {
-        var files: [URL]
-        var unreadableCount: Int
+    private struct Attempt {
+        /// What is in Photos now, even if there was an error afterwards.
+        var savedFiles: [URL] = []
+        var unreadableCount = 0
+        var error: SaveError?
     }
 
     @Published private(set) var status = FootageStatus()
@@ -199,8 +162,8 @@ final class FileProtectionManager: ObservableObject {
         isExporting = true
         publish()
         Task { @MainActor [self] in
-            let result = await export(clip)
-            finish(clip, with: result)
+            let attempt = await export(clip)
+            finish(clip, after: attempt)
         }
     }
 
@@ -226,43 +189,46 @@ final class FileProtectionManager: ObservableObject {
     // MARK: - Discard (only on the user's request)
 
     func discardRecovered() {
-        discard { try $0.discardRecovered() }
+        discard { try $0.discardRecovered(now: Date()) }
     }
 
     func discardIncomplete() {
-        discard { try $0.discardIncomplete() }
+        discard { try $0.discardIncomplete(now: Date()) }
     }
 
     func discardFailed() {
-        discard { try $0.discardFailed() }
+        discard { try $0.discardFailed(now: Date()) }
     }
 
     func discardUnreadable() {
-        discard { try $0.discardUnreadable() }
+        discard { try $0.discardUnreadable(now: Date()) }
     }
 
     // MARK: - Private: Export
 
-    private func finish(_ clip: ProtectedClip, with result: Result<SavedFiles, SaveError>) {
+    private func finish(_ clip: ProtectedClip, after attempt: Attempt) {
         isExporting = false
-        var savedSegments = 0
-        var isPartial = !clip.isComplete
-        switch result {
-        case .success(let saved):
-            savedSegments = saved.files.count
-            savedCount += 1
-            isPartial = isPartial || saved.unreadableCount > 0
-            let message = saved.unreadableCount > 0 ? SaveError.unreadable.message : nil
+        if !attempt.savedFiles.isEmpty {
+            let isDamaged = attempt.error == nil && attempt.unreadableCount > 0
             do {
-                try footage.saved(saved.files, of: clip, unreadable: message, now: Date())
+                try footage.saved(
+                    attempt.savedFiles, of: clip, unreadable: isDamaged ? SaveError.unreadable.message : nil, now: Date()
+                )
             } catch {
                 Log.storage.error("could not delete a saved clip: \(error.localizedDescription)")
             }
-        case .failure(let error):
+        }
+        if let error = attempt.error {
             footage.failed(clip, error.failure, message: error.message, now: Date())
+        } else {
+            savedCount += 1
         }
         publish()
-        onExportFinished?(ExportReport(trigger: clip.trigger, savedSegments: savedSegments, isPartial: isPartial))
+        onExportFinished?(ExportReport(
+            trigger: clip.trigger,
+            savedSegments: attempt.savedFiles.count,
+            isPartial: !clip.isComplete || attempt.unreadableCount > 0 || attempt.error != nil
+        ))
         exportPending()
     }
 
@@ -276,9 +242,34 @@ final class FileProtectionManager: ObservableObject {
         }
     }
 
-    /// Merges (if needed) and saves the playable segments of a clip. One damaged file, such as a segment cut off
-    /// within its first second, must not keep the others out of Photos; it is reported and stays on disk.
-    private func export(_ clip: ProtectedClip) async -> Result<SavedFiles, SaveError> {
+    /// Saves the playable segments of a clip. One damaged file, such as a segment cut off within its first second, must not
+    /// keep the others out of Photos; it is reported and stays on disk.
+    private func export(_ clip: ProtectedClip) async -> Attempt {
+        var attempt = Attempt()
+        do {
+            let playable = try await playableFiles(of: clip)
+            attempt.unreadableCount = clip.files.count - playable.count
+            guard !playable.isEmpty else { throw SaveError.unreadable }
+            let location = clip.location.map(CLLocation.init)
+            if clip.hasKnownOrder {
+                try await saveAsOne(playable, of: clip, location)
+                attempt.savedFiles = playable
+            } else {
+                for file in playable {
+                    try await saveToPhotos(file, clip.startDate(of: file), location)
+                    attempt.savedFiles.append(file)
+                }
+            }
+        } catch let error as SaveError {
+            attempt.error = error
+        } catch {
+            Log.storage.error("export failed: \(error.localizedDescription)")
+            attempt.error = .mergeFailed
+        }
+        return attempt
+    }
+
+    private func playableFiles(of clip: ProtectedClip) async throws -> [URL] {
         var playable: [URL] = []
         do {
             for file in clip.files where try await inspect(file) {
@@ -287,31 +278,17 @@ final class FileProtectionManager: ObservableObject {
         } catch {
             // Not a damaged file: the clip is tried again as a whole.
             Log.storage.error("could not read a segment: \(error.localizedDescription)")
-            return .failure(.readFailed)
+            throw SaveError.readFailed
         }
-        guard !playable.isEmpty else { return .failure(.unreadable) }
+        return playable
+    }
 
-        var temporaryFile: URL?
-        defer {
-            if let temporaryFile { try? fileManager.removeItem(at: temporaryFile) }
-        }
-        do {
-            let fileToSave: URL
-            if playable.count == 1 {
-                fileToSave = playable[0]
-            } else {
-                let merged = try await mergeFiles(playable, outputName: "\(clip.id).\(SegmentNaming.clipExtension)")
-                temporaryFile = merged
-                fileToSave = merged
-            }
-            try await saveToPhotos(fileToSave, clip.startDate, clip.location.map(CLLocation.init))
-            return .success(SavedFiles(files: playable, unreadableCount: clip.files.count - playable.count))
-        } catch let error as SaveError {
-            return .failure(error)
-        } catch {
-            Log.storage.error("export failed: \(error.localizedDescription)")
-            return .failure(.mergeFailed)
-        }
+    /// Merges the files if needed. The order must be the one they were recorded in.
+    private func saveAsOne(_ files: [URL], of clip: ProtectedClip, _ location: CLLocation?) async throws {
+        guard files.count > 1 else { return try await saveToPhotos(files[0], clip.startDate, location) }
+        let merged = try await mergeFiles(files, outputName: "\(clip.id).\(SegmentNaming.clipExtension)")
+        defer { try? fileManager.removeItem(at: merged) }
+        try await saveToPhotos(merged, clip.startDate, location)
     }
 
     /// Only errors that are about the content of the file mean that it is damaged. Any other one, such as a reset of the
@@ -352,6 +329,7 @@ final class FileProtectionManager: ObservableObject {
             isExporting: isExporting,
             waitingReason: footage.waitingReason,
             incompleteClips: footage.incompleteClips,
+            emptyClips: footage.incompleteClips - footage.savableIncompleteClips,
             recoveredSegments: footage.recoveredSegments,
             unreadableSegments: footage.unreadableSegments,
             isInaccessible: footage.isInaccessible
