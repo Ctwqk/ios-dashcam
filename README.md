@@ -190,7 +190,7 @@ contains the original author's team ID). The camera, motion sensors and GPS only
 
 ## Tests
 
-The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 257 XCTest cases).
+The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 263 XCTest cases).
 Another 67 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
 
 ```bash
@@ -280,19 +280,18 @@ docs/              screenshots captured by CI
 
 ## What has and has not been verified
 
-Verified in CI on a `macos-latest` runner (Xcode 26.6, iOS 26.5 SDK), before protect-first saving and recovery were added:
+Verified in CI on a `macos-latest` runner (Xcode 26.6, iOS 26.5 Simulator), with protect-first saving, recovery and
+the retries:
 
 - the app builds for the iOS Simulator with code signing disabled;
-- the then 79 `DashCamCore` tests pass, both with `swift test` on the macOS host and with `xcodebuild test` in an iOS
-  Simulator (they also pass with Swift 6.0 on Linux);
-- the then 10 simulator adapter tests pass, including generated video writing and merging;
+- the then 257 `DashCamCore` tests pass, both with `swift test` on the macOS host and with `xcodebuild test` in an iOS
+  Simulator (they also pass with Swift 6.3 on Linux);
+- all 67 simulator adapter tests pass, including generated video writing and merging;
 - SwiftLint reports no violations;
 - the app installs and launches in the simulator and renders the HUD and the Settings sheet (screenshots above).
 
-Of protect-first saving, recovery and the retries, CI has since built the app and run the core tests on the macOS host
-(253 of the 257 there are now). The simulator tests of the app layer have not run in a simulator yet: so far they have
-only been compiled and run on Linux, against stand-ins for Apple's frameworks, also with writers that fail or get stuck.
-They still need a green CI run, and a real crash on a real iPhone.
+The six core tests added since then, about saved files that cannot be deleted while more of their clip is left, have
+only run on Linux so far. Nothing has been tried with a real crash on a real iPhone.
 
 **Not verified on hardware.** Neither CI nor this review had an iPhone. Live camera/audio capture, HEVC encoding,
 saving to Photos, accelerometer-based detection, GPS, thermal throttling and real background behavior have not been
