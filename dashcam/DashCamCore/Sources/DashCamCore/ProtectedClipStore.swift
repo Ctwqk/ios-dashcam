@@ -108,7 +108,7 @@ public struct ProtectedClipStore: Sendable {
     /// Video files directly in `directory`, in recording order as far as that can be told.
     public func videoFiles(in directory: URL) throws -> [URL] {
         inRecordingOrder(
-            try fileSystem.contents(directory).filter { Self.videoExtensions.contains($0.pathExtension.lowercased()) }
+            try fileSystem.entries(in: directory).filter { Self.videoExtensions.contains($0.pathExtension.lowercased()) }
         ).files
     }
 
@@ -251,7 +251,7 @@ public struct ProtectedClipStore: Sendable {
             let directories = try clipDirectories()
             guard directories.unreadable.isEmpty else { return deleted }
             return try directories.readable.reduce(into: Set<String>()) { names, clipDirectory in
-                names.formUnion(try fileSystem.contents(clipDirectory).map(\.lastPathComponent))
+                names.formUnion(try fileSystem.entries(in: clipDirectory).map(\.lastPathComponent))
                 names.formUnion(try readManifest(in: clipDirectory).manifest?.unsettled ?? deleted)
             }.intersection(deleted)
         } catch {
@@ -286,7 +286,7 @@ public struct ProtectedClipStore: Sendable {
             for name in clip.expectedFiles where deleted.contains(name) { clip.delete(name) }
             try? write(clip)
         }
-        let files = try fileSystem.contents(clipDirectory).filter { deleted.contains($0.lastPathComponent) }
+        let files = try fileSystem.entries(in: clipDirectory).filter { deleted.contains($0.lastPathComponent) }
         for file in files { try? fileSystem.remove(file) }
         return !files.isEmpty
     }
@@ -321,7 +321,7 @@ public struct ProtectedClipStore: Sendable {
 
     /// Whether a file certainly does not exist. If its directory cannot be read, that is not certain.
     private func isGone(_ file: URL) -> Bool {
-        guard let siblings = try? fileSystem.contents(file.deletingLastPathComponent()) else { return false }
+        guard let siblings = try? fileSystem.entries(in: file.deletingLastPathComponent()) else { return false }
         return !siblings.contains { $0.lastPathComponent == file.lastPathComponent }
     }
 
@@ -468,7 +468,7 @@ public struct ProtectedClipStore: Sendable {
     }
 
     private func holdsNoFootage(_ clipDirectory: URL) throws -> Bool {
-        try fileSystem.contents(clipDirectory).allSatisfy { $0.lastPathComponent == Self.manifestName }
+        try fileSystem.entries(in: clipDirectory).allSatisfy { $0.lastPathComponent == Self.manifestName }
     }
 
     private func write(_ manifest: Manifest, in clipDirectory: URL) throws {
@@ -486,7 +486,7 @@ public struct ProtectedClipStore: Sendable {
     /// What cannot even be told to be a directory may be that of a clip.
     private func clipDirectories() throws -> (readable: [URL], unreadable: [URL]) {
         var directories: (readable: [URL], unreadable: [URL]) = ([], [])
-        for url in try fileSystem.contents(directory) {
+        for url in try fileSystem.entries(in: directory) {
             do {
                 if try fileSystem.isDirectory(url) { directories.readable.append(url) }
             } catch {

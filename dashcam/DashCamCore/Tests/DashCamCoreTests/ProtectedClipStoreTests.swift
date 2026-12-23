@@ -7,7 +7,7 @@ final class ProtectedClipStoreTests: XCTestCase {
     private var store: ProtectedClipStore { ProtectedClipStore(directory: root.appendingPathComponent("protected")) }
 
     override func setUpWithError() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("clipstore-\(UUID().uuidString)")
+        root = try makeTemporaryDirectory("clipstore")
         try FileManager.default.createDirectory(at: loop, withIntermediateDirectories: true)
         store.prepare()
     }

@@ -404,8 +404,7 @@ struct FootageDirectories {
     var exports: URL { root.appendingPathComponent("exports") }
 
     init() throws {
-        root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("pu-review-iosdashcam-tests-\(UUID().uuidString)")
+        root = try makeDirectory()
         try FileManager.default.createDirectory(at: segments, withIntermediateDirectories: true)
     }
 
@@ -488,11 +487,14 @@ extension XCTestCase {
         }
         XCTAssertTrue(condition(), "timed out", line: line)
     }
+}
 
-    func makeDirectory() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("pu-review-iosdashcam-tests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory
-    }
+/// A new temporary directory, by its real path: `/var` is a symbolic link, and `FileManager` lists what is behind it
+/// under `/private/var`. (`resolvingSymlinksInPath()` takes `/private` off again.)
+func makeDirectory() throws -> URL {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pu-review-iosdashcam-tests-\(UUID())")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    guard let path = realpath(directory.path, nil) else { throw CocoaError(.fileNoSuchFile) }
+    defer { free(path) }
+    return URL(fileURLWithPath: String(cString: path), isDirectory: true)
 }

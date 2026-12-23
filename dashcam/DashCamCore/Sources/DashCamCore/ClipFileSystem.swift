@@ -2,7 +2,8 @@ import Foundation
 
 /// The file operations that can fail while footage is protected or deleted. Tests replace them.
 public struct ClipFileSystem: Sendable {
-    /// Everything in a directory except hidden files.
+    /// Everything in a directory except hidden files. The URLs may be under another path than the directory was given by
+    /// (see `entries(in:)`), so only their last components say which files they are.
     public var contents: @Sendable (URL) throws -> [URL]
     public var isDirectory: @Sendable (URL) throws -> Bool
     public var move: @Sendable (_ file: URL, _ destination: URL) throws -> Void
@@ -54,6 +55,16 @@ public struct ClipFileSystem: Sendable {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     )
+
+    /// What `contents` lists, each as a child of `directory` as it was given.
+    ///
+    /// `FileManager` resolves symbolic links in what it lists, and `/var` is one on iOS and macOS: what is in `/var/…` comes
+    /// back as `/private/var/…`. That would not be equal to a URL made from `directory`, although it is the same file.
+    func entries(in directory: URL) throws -> [URL] {
+        try contents(directory).map {
+            directory.appendingPathComponent($0.lastPathComponent, isDirectory: $0.hasDirectoryPath)
+        }
+    }
 
     /// `nil` only if there certainly is no such file.
     func readIfPresent(_ file: URL) throws -> Data? {

@@ -29,7 +29,7 @@ class FootageTestCase: XCTestCase {
     var tombstones: SegmentTombstones { SegmentTombstones(loopDirectory: loop, fileSystem: makeFileSystem()) }
 
     override func setUpWithError() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("footage-\(UUID().uuidString)")
+        root = try makeTemporaryDirectory("footage")
         try FileManager.default.createDirectory(at: loop, withIntermediateDirectories: true)
     }
 
