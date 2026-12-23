@@ -377,3 +377,49 @@ final class InterruptedCleanupTests: FootageTestCase {
         )
     }
 }
+
+// MARK: - A manifest that is out of date
+
+extension InterruptedCleanupTests {
+    /// The clip is closed before its only segment turns out to be empty, while nobody can read or write anything. Its manifest
+    /// can be read again a while before there is space. It still says that the segment is awaited, and may be deletable or not.
+    func testAnOldManifestIsNotGivenUpBeforeANewOneCanBeWritten() throws {
+        for (isDeletable, retry) in Retry.allCases.flatMap({ [(true, $0), (false, $0)] }) {
+            _ = try writeSegments(1)
+            var footage = makeFootage()
+            let id = try XCTUnwrap(footage.protect(
+                [.awaited(recording("seg_late.mov"))], metadata: metadata(), location: nil, now: time(0)
+            ))
+            try block(protected.appendingPathComponent(id), .hiddenFile)
+            let recorded = try Data(contentsOf: manifest(of: id))
+            if !isDeletable { faults.undeletable = [ProtectedClipStore.manifestName] }
+            (faults.isManifestUnreadable, faults.isDiskFull) = (true, true)
+            XCTAssertTrue(footage.add([.empty("seg_late.mov")], to: id, now: time(0)))
+            XCTAssertEqual(footage.condition(of: id), .retrying)
+
+            // Twice: neither the first attempt may give it up, nor a later one that finds it as it was.
+            faults.isManifestUnreadable = false
+            for now in [30.0, 90] {
+                if retry == .requested { footage.retryNow(now: time(now - 1)) }
+                XCTAssertNil(footage.next(now: time(now)))
+                XCTAssertEqual(try? Data(contentsOf: manifest(of: id)), recorded, "nothing else tells what the clip was")
+                XCTAssertEqual(footage.condition(of: id), .retrying)
+                XCTAssertEqual(footage.nextRetry, time(now == 30 ? 90 : 210))
+            }
+
+            faults.isDiskFull = false
+            if retry == .requested { footage.retryNow(now: time(100)) }
+            XCTAssertNil(footage.next(now: time(retry == .requested ? 100 : 210)))
+            XCTAssertNil(footage.condition(of: id))
+            XCTAssertNil(footage.nextRetry)
+            XCTAssertEqual(try ProtectedClipStore(directory: protected).list().finished, [id])
+
+            footage = makeFootage()
+            try footage.recoverSegments(from: loop, now: time(300))
+            XCTAssertEqual([footage.recoveredSegments, footage.incompleteClips, footage.waitingClips], [1, 0, 0])
+            XCTAssertNil(footage.nextRetry)
+            XCTAssertEqual(try contents(of: loop), [])
+            try cleanUp()
+        }
+    }
+}

@@ -5,9 +5,10 @@ import XCTest
 
 @MainActor
 final class InterruptionTests: XCTestCase {
+    private let center = NotificationCenter()
+    private let session = AVCaptureSession()
+
     func testForegroundWaitsForCaptureInterruptionToEnd() async {
-        let center = NotificationCenter()
-        let session = AVCaptureSession()
         var active = false
         let service = AutoRestartService(
             session: session, notificationCenter: center, recoveryDelay: 0.01, applicationIsActive: { active }
@@ -34,8 +35,6 @@ final class InterruptionTests: XCTestCase {
     }
 
     func testCaptureRecoveryWaitsForForeground() async {
-        let center = NotificationCenter()
-        let session = AVCaptureSession()
         var active = false
         let service = AutoRestartService(
             session: session, notificationCenter: center, recoveryDelay: 0.01, applicationIsActive: { active }
@@ -57,8 +56,6 @@ final class InterruptionTests: XCTestCase {
     }
 
     func testNewInterruptionCancelsScheduledRestart() async {
-        let center = NotificationCenter()
-        let session = AVCaptureSession()
         let service = AutoRestartService(
             session: session, notificationCenter: center, recoveryDelay: 0.05, applicationIsActive: { true }
         )
@@ -77,8 +74,6 @@ final class InterruptionTests: XCTestCase {
     }
 
     func testManualStopCancelsScheduledRestart() async {
-        let center = NotificationCenter()
-        let session = AVCaptureSession()
         let service = AutoRestartService(
             session: session, notificationCenter: center, recoveryDelay: 0.05, applicationIsActive: { true }
         )
@@ -96,8 +91,6 @@ final class InterruptionTests: XCTestCase {
     }
 
     func testObserversDoNotStackAndIgnoreOtherSessions() async {
-        let center = NotificationCenter()
-        let session = AVCaptureSession()
         let service = AutoRestartService(session: session, notificationCenter: center)
         var stops = 0
         service.onShouldStop = { stops += 1 }
@@ -113,8 +106,6 @@ final class InterruptionTests: XCTestCase {
     }
 
     func testRuntimeErrorStopsRecordingBeforeRetry() async {
-        let center = NotificationCenter()
-        let session = AVCaptureSession()
         let service = AutoRestartService(session: session, notificationCenter: center)
         let stopped = expectation(description: "runtime error pauses writer")
         service.onShouldStop = { stopped.fulfill() }
@@ -126,8 +117,6 @@ final class InterruptionTests: XCTestCase {
     }
 
     func testRepeatedRuntimeErrorsWaitLongerUntilTheCameraWasStable() async {
-        let center = NotificationCenter()
-        let session = AVCaptureSession()
         let clock = ManualClock()
         let service = AutoRestartService(
             session: session, notificationCenter: center, recoveryDelay: 0.5,
@@ -162,8 +151,6 @@ final class InterruptionTests: XCTestCase {
     }
 
     func testANewRuntimeErrorReplacesTheScheduledRetry() async {
-        let center = NotificationCenter()
-        let session = AVCaptureSession()
         let clock = ManualClock()
         let service = AutoRestartService(
             session: session, notificationCenter: center, runtimeBackoff: RetryBackoff(base: 0.1, cap: 0.4),
@@ -295,10 +282,13 @@ final class InterruptedCleanupTests: XCTestCase {
         XCTAssertEqual(videoFiles(in: directories.segments), [], line: line)
     }
 
-    /// The only segment of a clip was empty. When the clip is closed, its manifest cannot be read, and the disk is full.
+    /// The only segment of a clip was empty. When the clip is closed, its manifest cannot be read, and the disk is full. Or the
+    /// writer says so only then (`isLate`), after the clip was closed: the manifest still says that the segment is awaited,
+    /// can be deleted or not, and can be read again a while before there is space.
     @MainActor
-    func testTheManifestOfAnEmptyClipSurvivesWhileItCannotBeRead() async throws {
-        for isHidden in [true, false] {
+    func testTheManifestOfAnEmptyClipSurvivesWhileItCannotBeReplaced() async throws {
+        let rounds = [(false, true, true), (false, false, true), (true, true, true), (true, true, false)]
+        for (isLate, isHidden, isDeletable) in rounds {
             let directories = try FootageDirectories()
             defer { directories.remove() }
             let disk = Disk()
@@ -311,16 +301,27 @@ final class InterruptedCleanupTests: XCTestCase {
             let directory = directories.protected.appendingPathComponent(clip)
             if isHidden { try Data().write(to: directory.appendingPathComponent(".hidden")) }
             if !isHidden { try setProtected(true, directories) }
-            loop.handle(.empty(segment))
+            if isLate { loop.endClip(.manual) } else { loop.handle(.empty(segment)) }
             let manifest = directory.appendingPathComponent("clip.json")
             let recorded = try Data(contentsOf: manifest)
 
             (disk.isManifestUnreadable, disk.isFull) = (true, true)
-            loop.endClip(.manual)
+            if !isDeletable { disk.undeletable = ["clip.json"] }
+            if isLate { loop.handle(.empty(segment)) } else { loop.endClip(.manual) }
             XCTAssertEqual(try? Data(contentsOf: manifest), recorded)
 
-            (disk.isManifestUnreadable, disk.isFull) = (false, false)
+            // Nothing else tells what the clip was. It stays until a new one is written, and that is tried until it works.
+            for time in [30.0, 90] where isLate {
+                (disk.isManifestUnreadable, disk.time) = (false, time)
+                protection.exportPending()
+                XCTAssertEqual(try? Data(contentsOf: manifest), recorded)
+                XCTAssertFalse(protection.isIdle)
+            }
+            (disk.isManifestUnreadable, disk.isFull, disk.time) = (false, false, 210)
             try setProtected(false, directories)
+            protection.exportPending()
+            XCTAssertEqual(protection.status, FootageStatus(), "nothing is left of the clip")
+            XCTAssertTrue(protection.isIdle)
             try Data([1]).write(to: directories.segments.appendingPathComponent("other.mov"))
             try assertIsRecovered(launch(directories, disk), ["other.mov"], directories)
         }

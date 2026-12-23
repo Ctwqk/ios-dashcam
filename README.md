@@ -141,8 +141,11 @@ counts as such a clip, and the attempt at launch is the first one that its delay
 manifest that says that all is saved is never deleted before its directory is gone: it is only moved out of it for that
 moment, and back if the directory stays, which works on a full disk as well. If it cannot be moved back, it counts where it
 is, and that is tried again whenever the clip is looked at. Nor is a manifest deleted because it cannot be read: it may say
-just that. A delay begins when something fails, however long it took to get there, and until it is over the directory is not
-tried again. Then one attempt is enough to write down what was saved if there is space, even if the directory stays.
+just that. If nothing is left of a clip because its segments turned out to be empty, its manifest is out of date, whatever it
+says. It is replaced by one that says so, or goes together with the directory, but it is never deleted first: on a full disk
+nothing else would tell what the clip was. Until one of the two has worked, that is tried again. A delay begins when
+something fails, however long it took to get there, and until it is over the directory is not tried again. Then one attempt
+is enough to write down what was saved if there is space, even if the directory stays.
 
 **Nothing of an earlier session is saved before it is in order.** That takes the list of deleted segments and the clip's
 directory: deleted segments are removed from the clip, and it gets those its manifest names. While the list cannot be read,
