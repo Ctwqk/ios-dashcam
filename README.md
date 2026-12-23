@@ -190,8 +190,8 @@ contains the original author's team ID). The camera, motion sensors and GPS only
 
 ## Tests
 
-The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 192 XCTest cases).
-Another 46 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
+The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 253 XCTest cases).
+Another 67 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
 
 ```bash
 make test-core        # swift test on the macOS host (also works on Linux: cd dashcam/DashCamCore && swift test)
@@ -289,9 +289,9 @@ Verified in CI on a `macos-latest` runner (Xcode 26.6, iOS 26.5 SDK), before pro
 - SwiftLint reports no violations;
 - the app installs and launches in the simulator and renders the HUD and the Settings sheet (screenshots above).
 
-Protect-first saving, recovery and the retries have only been run on Linux so far: the 171 core tests, and the app layer
+Protect-first saving, recovery and the retries have passed only on Linux so far: the 253 core tests, and the app layer
 (without the views) compiled against stand-ins for Apple's frameworks, also with writers that fail or get stuck. They
-still need a CI run, and a real crash on a real iPhone.
+still need a green CI run, and a real crash on a real iPhone.
 
 **Not verified on hardware.** Neither CI nor this review had an iPhone. Live camera/audio capture, HEVC encoding,
 saving to Photos, accelerometer-based detection, GPS, thermal throttling and real background behavior have not been
