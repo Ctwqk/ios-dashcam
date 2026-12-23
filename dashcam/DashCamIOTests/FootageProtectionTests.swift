@@ -479,14 +479,14 @@ extension XCTestCase {
         let paths = FileManager.default.enumerator(atPath: directory.path)?.allObjects as? [String] ?? []
         return paths.filter { $0.hasSuffix(".mov") || $0.hasSuffix(".mp4") }.map { ($0 as NSString).lastPathComponent }
     }
+}
 
-    @MainActor
-    func waitUntil(line: UInt = #line, _ condition: () -> Bool) async {
-        for _ in 0..<500 where !condition() {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTAssertTrue(condition(), "timed out", line: line)
-    }
+/// Not a method of `XCTestCase`: Swift shows those to Objective-C where it can, and an `async` one that is shown cannot
+/// take a closure that does not escape ("escaping local function captures non-escaping value").
+@MainActor
+func waitUntil(line: UInt = #line, _ condition: () -> Bool) async {
+    for _ in 0..<500 where !condition() { try? await Task.sleep(nanoseconds: 10_000_000) }
+    XCTAssertTrue(condition(), "timed out", line: line)
 }
 
 /// A new temporary directory, by its real path: `/var` is a symbolic link, and `FileManager` lists what is behind it
