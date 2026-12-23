@@ -191,13 +191,13 @@ public struct ProtectedClipStore: Sendable {
         }
     }
 
-    /// Deletes the given files of a clip once they are safe elsewhere, and its directory when nothing else is in it or
-    /// missing, apart from the missing segments in `accepted`. Any other file stays, and so does the directory if it cannot
-    /// be read.
+    /// Deletes the given files of a clip once they are safe elsewhere, with those that were saved before and are still there,
+    /// and its directory when nothing else is in it or missing, apart from the missing segments in `accepted`. Any other
+    /// file stays, and so does the directory if it cannot be read.
     ///
     /// Throws unless there is a manifest that says what was saved, or the directory is certainly gone afterwards.
     /// With `isGuessed`, `clip` is only what was found without a manifest. If there may be a usable one by now, that stays,
-    /// too: it may be all that names some segments. With `isTooEarly`, one may still come back, so only `files` are deleted, and
+    /// too: it may be all that names some segments. With `isTooEarly`, one may still come back, so only files are deleted, and
     /// this throws unless the directory is gone.
     public func remove(
         _ files: [URL], from clip: ProtectedClip, accepting accepted: [String] = [], isGuessed: Bool = false,
@@ -214,7 +214,8 @@ public struct ProtectedClipStore: Sendable {
         // First, so that they are neither saved again nor reported missing if the app is killed now. On a full disk this
         // can fail, but then the files have to go all the more.
         let record = isReplaceable.flatMap { Result { try write(clip) } }
-        for file in files { try fileSystem.removeIfPresent(file) }
+        let earlier = clip.savedFiles.map { clip.directory.appendingPathComponent($0) }.filter { !files.contains($0) }
+        for file in files + earlier { try fileSystem.removeIfPresent(file) }
         _ = try isThere.get()
         try isReplaceable.get()
         guard try holdsNoFootage(clip.directory), !clip.isWorthKeeping else { return try record.get() }

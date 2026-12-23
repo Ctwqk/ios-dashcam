@@ -21,9 +21,10 @@ final class LeftoverDirectoryTests: FootageTestCase {
         }
     }
 
-    /// The manifest is written at once, but the saved file can only be deleted at the next launch, when the disk is full.
-    func testTheManifestIsNotGivenUpWhenTheRestIsClearedAwayAtLaunch() throws {
-        for obstacle in Obstacle.allCases {
+    /// The manifest is written at once, but the saved file can only be deleted later, when the disk is full: at the next
+    /// attempt, or at the next launch if there is none before.
+    func testTheManifestIsNotGivenUpWhenTheRestIsClearedAwayLater() throws {
+        for (obstacle, isRetried) in Obstacle.allCases.flatMap({ [($0, false), ($0, true)] }) {
             let files = try writeSegments(2)
             var footage = makeFootage()
             let id = try XCTUnwrap(protect([files[0]], in: &footage))
@@ -33,7 +34,12 @@ final class LeftoverDirectoryTests: FootageTestCase {
             faults.undeletable = []
             faults.writesUntilFull = 0
             try block(protected.appendingPathComponent(id), obstacle)
-            XCTAssertNil(footage.nextRetry)
+            XCTAssertEqual(footage.nextRetry, time(30))
+            if isRetried {
+                XCTAssertNil(footage.next(now: time(30)))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: clip.files[0].path))
+                XCTAssertNil(footage.nextRetry, "the directory is left to the next launch")
+            }
             try checkIsOver(id, obstacle)
         }
     }

@@ -73,8 +73,8 @@ extension ProtectedFootage {
         /// Whether what there was of the clip is saved since its manifest was lost, and that is on disk: there is a manifest
         /// again, or the clip's directory is gone.
         var isSettled = false
-        /// Whether something of the clip was saved, but that is not on disk yet, or its directory is all that is left of it. It
-        /// is tried again to put that right.
+        /// Whether something of the clip was saved, but that is not on disk yet, or files that are saved are still there, or its
+        /// directory is all that is left of it. It is tried again to put that right.
         var isUnfinished = false
         /// When that is tried again without the user asking for it. Each clip has its own delay, whatever happens to others: its
         /// manifest may only be out of reach for a while, and must not be replaced by a guess before that.
@@ -102,13 +102,21 @@ extension ProtectedFootage {
                 && clip.files.allSatisfy { unplayable.contains($0.lastPathComponent) }
         }
 
-        /// Whether there is nothing left to do for the clip, if it has no footage on disk any more. Without a manifest that says
-        /// so, segments elsewhere may still turn out to be its, until its directory is gone as well. Even if they cannot, the
-        /// next launch could not tell what an empty directory was for.
-        func isOver(in listing: ProtectedClipStore.Listing) -> Bool {
+        /// Returns whether there is nothing left to do for the clip, which has no footage on disk any more. Without a manifest
+        /// that says so, segments elsewhere may still turn out to be its, until its directory is gone as well. Even if they
+        /// cannot, the next launch could not tell what an empty directory was for.
+        ///
+        /// With such a manifest nothing is saved twice, and no segment elsewhere is the clip's. But files that are saved may
+        /// still be in `store`, because they could not be deleted. They are no footage any more, but they take its space, so
+        /// the clip is not over before they are gone.
+        mutating func conclude(in listing: ProtectedClipStore.Listing, _ store: ProtectedClipStore) -> Bool {
             guard !isOpen, !clip.isWorthKeeping else { return false }
-            if !isUnfinished || listing.finished.contains(clip.id) { return true }
-            return !isOwnerUnknown && !listing.vacant.contains { $0.id == clip.id }
+            if !isUnfinished { return true }
+            guard listing.finished.contains(clip.id) else {
+                return !isOwnerUnknown && !listing.vacant.contains { $0.id == clip.id }
+            }
+            (isGuessed, isManifestLost, isSettled) = (false, false, true)
+            return !store.holdsSavedFiles(of: clip)
         }
 
         /// Whether a part of it is saved, and its manifest is back since it was `known`, and names segments nobody knew of
@@ -230,6 +238,13 @@ extension ProtectedFootage {
             isManifestLost = false
             settle(false)
         }
+    }
+}
+
+extension ProtectedClipStore {
+    /// Whether files of `clip` that are saved are still in its directory. If that cannot be told, they may be.
+    func holdsSavedFiles(of clip: ProtectedClip) -> Bool {
+        clip.savedFiles.contains { (try? fileSystem.exists(clip.directory.appendingPathComponent($0))) != false }
     }
 }
 

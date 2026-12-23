@@ -444,7 +444,7 @@ public struct ProtectedFootage: Sendable {
     /// Reads the clips from disk again. One that cannot be read right now is not gone: it stays as it was known last, but
     /// without what the user has deleted.
     private mutating func reload(now: () -> Date) {
-        let (deleted, delay) = (store.deleted, backoff)
+        let (clips, deleted, delay) = (store, store.deleted, backoff)
         for id in entries.keys { entries[id]?.delete(deleted) }
         if let listing = try? store.list() {
             isStoreUnreadable = false
@@ -462,7 +462,7 @@ public struct ProtectedFootage: Sendable {
                 entries[id]?.update(found: found[id], isManifestLost: listing.unrecorded.contains(id))
                 // What was saved, or what the user said, was only about what there was without the manifest.
                 if let known, entries[id]?.hasMore(than: known, except: deleted) == true { queue.reopen(id) }
-                if found[id] == nil, entries[id]?.isOver(in: listing) == true { entries[id] = nil }
+                if found[id] == nil, entries[id]?.conclude(in: listing, clips) == true { entries[id] = nil }
             }
             for clip in listing.clips where entries[clip.id] == nil {
                 entries[clip.id] = Entry(found: clip, isManifestLost: listing.unrecorded.contains(clip.id))

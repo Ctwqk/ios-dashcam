@@ -366,7 +366,8 @@ extension DamagedManifestTests {
         }
     }
 
-    /// The saved segment cannot be deleted, but there is a manifest that says so. That proves enough.
+    /// The saved segment cannot be deleted, but there is a manifest that says so. That proves enough: the other segment is
+    /// not the clip's. Only the file is still to be deleted.
     func testASavedSegmentThatCannotBeDeletedKeepsNothingBack() throws {
         for damage in ["{", nil] {
             let files = try writeSegments(2)
@@ -375,7 +376,13 @@ extension DamagedManifestTests {
             var footage = makeFootage()
             let clip = try approvedClip(in: &footage)
             try? footage.saved(clip.files, of: clip, unreadable: nil, now: time(0))
+            XCTAssertEqual([footage.recoveredSegments, footage.incompleteClips], [1, 0])
+            XCTAssertEqual(footage.nextRetry, time(30), "the file is tried again")
+
+            faults.undeletable = []
+            XCTAssertNil(footage.next(now: time(30)))
             XCTAssertNil(footage.condition(of: id))
+            XCTAssertFalse(try contents(of: protected).contains(id))
             XCTAssertNil(footage.nextRetry)
             XCTAssertEqual([footage.recoveredSegments, footage.incompleteClips], [1, 0])
             try cleanUp()
