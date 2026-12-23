@@ -128,13 +128,19 @@ extension ProtectedFootage {
         /// `removal` is what became of deleting the saved files from the store. If that failed, there may be no usable
         /// manifest yet, so segments elsewhere may still be the clip's. Trying before `retryAfter` does not postpone that.
         mutating func settle(_ removal: Result<Void, Error>, _ backoff: RetryBackoff, now: Date) {
-            if case .success = removal { return settle(true) }
+            // Then nothing that is saved is left in the clip's directory, either.
+            if case .success = removal { return (isSettled, isUnfinished, cleanup) = (true, false, AccessRetry()) }
             (isSettled, isUnfinished) = (false, true)
             if cleanup.isDue(at: now) { cleanup.failed(backoff, now: now) }
         }
 
-        private mutating func settle(_ isSettled: Bool) {
-            (self.isSettled, isUnfinished, cleanup) = (isSettled, false, AccessRetry())
+        /// What is on disk about the clip makes sense (again), so that is no longer what is unfinished. But files that are saved
+        /// may still be in `store`, whatever else there is of the clip, because they could not be deleted. Then it stays
+        /// unfinished, and due when it was, until they are gone.
+        private mutating func settle(_ isSettled: Bool, in store: ProtectedClipStore) {
+            self.isSettled = isSettled
+            if isUnfinished, store.holdsSavedFiles(of: clip) { return }
+            (isUnfinished, cleanup) = (false, AccessRetry())
         }
 
         /// Whether it has to be left as it is for now, unless the user asks for another attempt.
@@ -204,39 +210,39 @@ extension ProtectedFootage {
         }
 
         /// Forgets what was read before the list of deleted segments, but not what the user has said.
-        mutating func replace(with found: ProtectedClip, isManifestLost: Bool) {
+        mutating func replace(with found: ProtectedClip, isManifestLost: Bool, in store: ProtectedClipStore) {
             let isUndeleted = clip.isUndeleted || found.isUndeleted
             clip = found
             clip.isUndeleted = isUndeleted
             isOutdated = false
             isGuessed = isManifestLost
             self.isManifestLost = isManifestLost
-            if !isManifestLost { settle(isSettled) }
+            if !isManifestLost { settle(isSettled, in: store) }
         }
 
         /// `found` is the clip as it is on disk, or `nil` if there is no footage in its directory.
-        mutating func update(found: ProtectedClip?, isManifestLost: Bool) {
-            if isGuessed, !isManifestLost, let found { return complete(from: found) }
+        mutating func update(found: ProtectedClip?, isManifestLost: Bool, in store: ProtectedClipStore) {
+            if isGuessed, !isManifestLost, let found { return complete(from: found, in: store) }
             // There is something of it after all, so the user can decide about that.
-            if isVacant, found != nil { settle(false) }
+            if isVacant, found != nil { settle(false, in: store) }
             clip.update(found: found?.files ?? [])
             // Without it, the next launch could not tell whether the clip is complete.
             if isManifestLost, clip.isSealed || isOpen { isRecorded = false }
             // Only a manifest that makes sense again proves that this is over.
             guard found != nil else { return }
             self.isManifestLost = isManifestLost
-            if !isManifestLost { settle(false) }
+            if !isManifestLost { settle(false, in: store) }
         }
 
         /// Its manifest is back, and may name segments elsewhere, or deleted ones. Nothing there is nobody's, and the clip is
         /// not saved, before they have been looked for.
-        private mutating func complete(from found: ProtectedClip) {
+        private mutating func complete(from found: ProtectedClip, in store: ProtectedClipStore) {
             clip.complete(from: found)
             if clip != found { isRecorded = false }
             isUnresolved = true
             isGuessed = false
             isManifestLost = false
-            settle(false)
+            settle(false, in: store)
         }
     }
 }

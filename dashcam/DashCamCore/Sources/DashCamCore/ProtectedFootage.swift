@@ -452,14 +452,14 @@ public struct ProtectedFootage: Sendable {
             let found = Dictionary(uniqueKeysWithValues: listing.clips.map { ($0.id, $0) })
             for (id, entry) in entries where entry.isOutdated && isReadable(id) {
                 if let clip = found[id] {
-                    entries[id]?.replace(with: clip, isManifestLost: listing.unrecorded.contains(id))
+                    entries[id]?.replace(with: clip, isManifestLost: listing.unrecorded.contains(id), in: clips)
                 } else {
                     entries[id] = nil
                 }
             }
             for id in entries.keys where isReadable(id) {
                 let known = entries[id]
-                entries[id]?.update(found: found[id], isManifestLost: listing.unrecorded.contains(id))
+                entries[id]?.update(found: found[id], isManifestLost: listing.unrecorded.contains(id), in: clips)
                 // What was saved, or what the user said, was only about what there was without the manifest.
                 if let known, entries[id]?.hasMore(than: known, except: deleted) == true { queue.reopen(id) }
                 if found[id] == nil, entries[id]?.conclude(in: listing, clips) == true { entries[id] = nil }
