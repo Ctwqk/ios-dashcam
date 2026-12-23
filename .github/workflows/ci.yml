@@ -1,7 +1,9 @@
 name: CI
 
+# A branch that has a pull request is built for that; building each push to it as well would do the same work twice.
 on:
   push:
+    branches: [main]
   pull_request:
 
 concurrency:
@@ -32,6 +34,10 @@ jobs:
         run: |
           set -o pipefail
           make test-core-ios | tee test-ios.log | tail -30
+      # `tail` shows how xcodebuild ended, not why: the diagnostics are further up.
+      - name: Diagnostics (iOS Simulator)
+        if: failure()
+        run: grep -sE "(error|warning):|Test Case .* failed" test-ios.log | sort -u | head -200 || true
 
   app:
     name: Build app for iOS Simulator
@@ -42,13 +48,19 @@ jobs:
         run: |
           set -o pipefail
           make build | tee build.log | tail -5
-      - name: Compiler warnings
+      # `tail` shows only which build commands failed: the errors that made them fail are further up.
+      - name: Compiler errors and warnings
         if: always()
-        run: grep -E "warning:" build.log | sort -u | head -60 || true
+        run: |
+          grep -sE "error:" build.log | sort -u | head -100 || true
+          grep -sE "warning:" build.log | sort -u | head -60 || true
       - name: App adapter tests (iOS Simulator)
         run: |
           set -o pipefail
           make test-app-ios | tee test-app.log | tail -30
+      - name: Diagnostics (app adapter tests)
+        if: failure()
+        run: grep -sE "(error|warning):|Test Case .* failed" test-app.log | sort -u | head -200 || true
       - name: Launch in simulator and capture screenshots
         run: make screenshots
       - uses: actions/upload-artifact@v4

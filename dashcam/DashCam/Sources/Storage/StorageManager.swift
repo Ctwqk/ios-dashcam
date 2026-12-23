@@ -70,15 +70,16 @@ final class StorageManager: ObservableObject {
 
     // MARK: - Private
 
+    /// Includes subdirectories: protected storage has one per clip.
     private func directorySize(_ url: URL) -> Int64 {
-        guard let files = try? fileManager.contentsOfDirectory(
+        guard let files = fileManager.enumerator(
             at: url,
             includingPropertiesForKeys: [.fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return 0 }
 
-        return files.reduce(Int64(0)) { total, fileURL in
-            let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        return files.reduce(Int64(0)) { total, item in
+            let size = (try? (item as? URL)?.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
             return total + Int64(size)
         }
     }

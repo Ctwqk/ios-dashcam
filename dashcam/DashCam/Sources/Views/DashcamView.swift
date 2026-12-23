@@ -16,6 +16,7 @@ struct DashcamView: View {
             VStack {
                 topOverlay
                 Spacer()
+                FootageStatusView(viewModel: viewModel)
                 bottomOverlay
             }
 
@@ -45,6 +46,7 @@ struct DashcamView: View {
         .onChange(of: scenePhase) { _, newPhase in
             guard newPhase == .active else { return }
             viewModel.refreshCameraAvailability()
+            viewModel.retryExports(isRequested: false)
         }
         .alert(NSLocalizedString("alert.stopRecording", comment: ""), isPresented: $viewModel.showSaveDialog) {
             Button(NSLocalizedString("alert.saveToPhotos", comment: ""), role: nil) {
@@ -345,6 +347,126 @@ struct DashcamView: View {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%02d:%02d", m, s)
+    }
+}
+
+// MARK: - Footage that is not in Photos yet
+
+/// Stays on screen for as long as there is something to report. Questions about older footage wait until
+/// recording has stopped.
+private struct FootageStatusView: View {
+    @ObservedObject var viewModel: DashcamViewModel
+    @State private var pendingDiscard: Discard?
+
+    private enum Discard { case failed, incomplete, undeleted, recovered, unreadable }
+
+    private var footage: FootageStatus { viewModel.footage }
+    private var isIdle: Bool { viewModel.recordingState == .idle }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            if footage.waitingClips > 0 {
+                row(waitingText, detail: footage.waitingReason) {
+                    if footage.isExporting {
+                        ProgressView()
+                    } else if footage.waitingReason != nil {
+                        Button("footage.retry") { viewModel.retryExports() }
+                        if isIdle { discardButton(.failed) }
+                    }
+                }
+            }
+            if footage.incompleteClips > 0 {
+                row(Text("footage.incomplete \(footage.incompleteClips)")) {
+                    if isIdle {
+                        if footage.incompleteClips > footage.emptyClips {
+                            Button("footage.saveAnyway") { viewModel.saveIncompleteFootage() }
+                        }
+                        discardButton(.incomplete)
+                    }
+                }
+            }
+            if footage.hasUndeletedFootage {
+                row(Text("footage.deleteFailed")) {
+                    if isIdle, footage.undeletedClips > 0 {
+                        Button("alert.saveToPhotos") { viewModel.saveUndeletedFootage() }
+                        discardButton(.undeleted)
+                    }
+                }
+            }
+            if footage.isInaccessible {
+                row(Text("footage.inaccessible")) {
+                    Button("footage.retry") { viewModel.retryExports() }
+                }
+            }
+            if isIdle, footage.recoveredSegments > 0 {
+                row(Text("footage.recovered \(footage.recoveredSegments)")) {
+                    Button("alert.saveToPhotos") { viewModel.saveRecoveredFootage() }
+                    discardButton(.recovered)
+                }
+            }
+            if isIdle, footage.unreadableSegments > 0 {
+                row(Text("footage.unreadable \(footage.unreadableSegments)")) {
+                    discardButton(.unreadable)
+                }
+            }
+        }
+        .alert("footage.deleteTitle", isPresented: isConfirming, presenting: pendingDiscard) { discard in
+            Button("footage.delete", role: .destructive) { perform(discard) }
+            Button("footage.keep", role: .cancel) {}
+        } message: { _ in
+            Text("footage.deleteMessage")
+        }
+    }
+
+    private var waitingText: Text {
+        footage.isExporting
+            ? Text("footage.saving \(footage.waitingClips)")
+            : Text("footage.waiting \(footage.waitingClips)")
+    }
+
+    private var isConfirming: Binding<Bool> {
+        Binding(get: { pendingDiscard != nil }, set: { if !$0 { pendingDiscard = nil } })
+    }
+
+    private func discardButton(_ discard: Discard) -> some View {
+        Button("footage.delete", role: .destructive) { pendingDiscard = discard }
+    }
+
+    private func perform(_ discard: Discard) {
+        switch discard {
+        case .failed: viewModel.discardFailedFootage()
+        case .incomplete: viewModel.discardIncompleteFootage()
+        case .undeleted: viewModel.discardUndeletedFootage()
+        case .recovered: viewModel.discardRecoveredFootage()
+        case .unreadable: viewModel.discardUnreadableFootage()
+        }
+    }
+
+    private func row<Actions: View>(
+        _ title: Text,
+        detail: String? = nil,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                title.font(.system(size: 13, weight: .semibold))
+                if let detail {
+                    Text(detail)
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.7))
+                }
+            }
+            Spacer(minLength: 0)
+            actions()
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .foregroundColor(.white)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 520)
+        .background(Color.black.opacity(0.75))
+        .cornerRadius(10)
     }
 }
 

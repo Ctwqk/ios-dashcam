@@ -1,7 +1,7 @@
 import AVFoundation
 import DashCamCore
 
-/// Wraps a single AVAssetWriter to produce one MP4 segment file.
+/// Wraps a single AVAssetWriter to produce one QuickTime segment file.
 /// Each instance is used once: create -> append buffers -> finish -> discard.
 ///
 /// Thread safety: sample buffers are appended from `CameraManager.bufferQueue`, while
@@ -17,6 +17,15 @@ final class SegmentWriter {
         case finishing  // finishWriting called, waiting for completion
         case finished   // done, file is ready
         case failed(Error)
+    }
+
+    /// What became of the segment, unless it failed. Only the writer knows: a file that cannot be found says nothing about
+    /// whether something was recorded into it.
+    enum Outcome {
+        /// The file is complete.
+        case recorded(Segment)
+        /// It never got a frame, so there is no file and nothing is missing.
+        case empty(Segment)
     }
 
     enum WriterError: LocalizedError {
@@ -42,6 +51,8 @@ final class SegmentWriter {
 
     private let lock = NSLock()
     private var stateStorage: State = .idle
+    /// Whether anything went into the file.
+    private var hasSamples = false
 
     private let assetWriter: AVAssetWriter
     private let videoInput: AVAssetWriterInput
@@ -70,7 +81,10 @@ final class SegmentWriter {
             try FileManager.default.removeItem(at: outputURL)
         }
 
-        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
+        // Write the index as the recording goes on instead of only at the end: a segment cut off by a crash or a flat
+        // battery then stays playable up to its last second. Must be set before writing starts.
+        writer.movieFragmentInterval = CMTime(seconds: 1, preferredTimescale: 600)
 
         // --- Video input ---
         let codecType: AVVideoCodecType = config.codec == .hevc ? .hevc : .h264
@@ -132,7 +146,10 @@ final class SegmentWriter {
             }
 
             guard case .writing = stateStorage, videoInput.isReadyForMoreMediaData else { return false }
-            if videoInput.append(sampleBuffer) { return true }
+            if videoInput.append(sampleBuffer) {
+                hasSamples = true
+                return true
+            }
 
             refreshFailure()
             return false
@@ -147,7 +164,7 @@ final class SegmentWriter {
             guard case .writing = stateStorage,
                   let audioInput, audioInput.isReadyForMoreMediaData else { return false }
             let appended = audioInput.append(sampleBuffer)
-            if !appended { refreshFailure() }
+            if appended { hasSamples = true } else { refreshFailure() }
             return appended
         }
     }
@@ -155,10 +172,10 @@ final class SegmentWriter {
     // MARK: - Finishing
 
     /// Finalizes the file. The completion is always called exactly once, on an arbitrary queue.
-    /// A failed segment's partial file is removed.
-    func finish(completion: @escaping (Result<Segment, Error>) -> Void) {
+    /// A failed segment's partial file is removed. One that was offered frames but took none has failed, too.
+    func finish(completion: @escaping (Result<Outcome, Error>) -> Void) {
         enum Action {
-            case complete(Result<Segment, Error>, removeFile: Bool)
+            case complete(Result<Outcome, Error>, removeFile: Bool)
             case finishWriting
         }
 
@@ -168,13 +185,18 @@ final class SegmentWriter {
             case .idle:
                 // Never received any buffers: there is no file to keep.
                 stateStorage = .finished
-                return .complete(.success(closedSegment()), removeFile: true)
+                return .complete(.success(.empty(closedSegment())), removeFile: true)
             case .failed(let error):
                 return .complete(.failure(error), removeFile: true)
             case .finishing:
                 return .complete(.failure(WriterError.alreadyFinishing), removeFile: false)
             case .finished:
-                return .complete(.success(closedSegment()), removeFile: false)
+                let segment = closedSegment()
+                return .complete(.success(hasSamples ? .recorded(segment) : .empty(segment)), removeFile: false)
+            case .writing where !hasSamples:
+                assetWriter.cancelWriting()
+                stateStorage = .failed(WriterError.appendFailed)
+                return .complete(.failure(WriterError.appendFailed), removeFile: true)
             case .writing:
                 stateStorage = .finishing
                 videoInput.markAsFinished()
@@ -192,13 +214,14 @@ final class SegmentWriter {
 
         case .finishWriting:
             assetWriter.finishWriting {
-                if let failure = self.assetWriter.error {
+                if self.assetWriter.status != .completed {
+                    let failure = self.assetWriter.error ?? WriterError.appendFailed
                     self.lock.withLock { self.stateStorage = .failed(failure) }
                     try? FileManager.default.removeItem(at: self.outputURL)
                     completion(.failure(failure))
                 } else {
                     self.lock.withLock { self.stateStorage = .finished }
-                    completion(.success(self.closedSegment()))
+                    completion(.success(.recorded(self.closedSegment())))
                 }
             }
         }

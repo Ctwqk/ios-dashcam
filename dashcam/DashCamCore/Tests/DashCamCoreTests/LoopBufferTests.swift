@@ -71,94 +71,6 @@ final class LoopBufferTests: XCTestCase {
         XCTAssertEqual(buffer.totalDuration, 0)
     }
 
-    // MARK: - Export hold
-
-    func testHeldSegmentIsEvictedFromTheLoopButItsDeletionIsDeferred() {
-        var buffer = LoopBuffer(maxSegments: 2)
-        let segments = makeSegments(2)
-        segments.forEach { buffer.append($0) }
-        buffer.hold(segments.map(\.id))
-
-        let next = makeSegment(startingAt: 120)
-        let deletableNow = buffer.append(next)
-
-        XCTAssertTrue(deletableNow.isEmpty, "a held segment's file must not be deleted during export")
-        XCTAssertEqual(buffer.segments.map(\.id), [segments[1].id, next.id])
-
-        XCTAssertEqual(buffer.release(segments.map(\.id)).map(\.id), [segments[0].id])
-        XCTAssertTrue(buffer.release(segments.map(\.id)).isEmpty, "deferred deletions are reported only once")
-    }
-
-    func testUnheldSegmentsAreStillDeletedWhileOthersAreHeld() {
-        var buffer = LoopBuffer(maxSegments: 3)
-        let segments = makeSegments(3)
-        segments.forEach { buffer.append($0) }
-        buffer.hold([segments[0].id])
-
-        let deletable = buffer.setMaxSegments(1)
-
-        XCTAssertEqual(deletable.map(\.id), [segments[1].id])
-        XCTAssertEqual(buffer.release([segments[0].id]).map(\.id), [segments[0].id])
-    }
-
-    func testRemoveAllDefersHeldSegments() {
-        var buffer = LoopBuffer(maxSegments: 3)
-        let segments = makeSegments(3)
-        segments.forEach { buffer.append($0) }
-        buffer.hold([segments[1].id])
-
-        XCTAssertEqual(Set(buffer.removeAll().map(\.id)), [segments[0].id, segments[2].id])
-        XCTAssertEqual(buffer.release([segments[1].id]).map(\.id), [segments[1].id])
-    }
-
-    func testOverlappingExportsKeepTheFileUntilTheLastOneFinishes() {
-        var buffer = LoopBuffer(maxSegments: 1)
-        let segments = makeSegments(1)
-        buffer.append(segments[0])
-        buffer.hold([segments[0].id])   // e.g. collision export
-        buffer.hold([segments[0].id])   // e.g. manual save while the first is running
-
-        XCTAssertTrue(buffer.append(makeSegment(startingAt: 60)).isEmpty)
-        XCTAssertTrue(buffer.release([segments[0].id]).isEmpty, "one export is still using the file")
-        XCTAssertEqual(buffer.release([segments[0].id]).map(\.id), [segments[0].id])
-    }
-
-    func testReleasingWithoutAHoldIsANoOp() {
-        var buffer = LoopBuffer(maxSegments: 2)
-        XCTAssertTrue(buffer.release([UUID()]).isEmpty)
-    }
-
-    func testSuccessfulSaveRemovesOnlyItsSnapshot() {
-        var buffer = LoopBuffer(maxSegments: 5)
-        let segments = makeSegments(3)
-        buffer.append(segments[0])
-        buffer.append(segments[1])
-        let snapshot = buffer.segments.map(\.id)
-        buffer.hold(snapshot)
-        buffer.append(segments[2]) // Recording resumed while Photos was saving.
-
-        XCTAssertTrue(buffer.remove(snapshot).isEmpty)
-        XCTAssertEqual(buffer.segments.map(\.id), [segments[2].id])
-        XCTAssertEqual(buffer.release(snapshot).map(\.id), snapshot)
-        XCTAssertTrue(buffer.remove(snapshot).isEmpty)
-    }
-
-    func testSavedSnapshotStillHonorsAnOverlappingExport() {
-        var buffer = LoopBuffer(maxSegments: 2)
-        let segments = makeSegments(3)
-        buffer.append(segments[0])
-        buffer.append(segments[1])
-        let snapshot = buffer.segments.map(\.id)
-        buffer.hold(snapshot)
-        buffer.hold(snapshot)
-        buffer.append(segments[2]) // First saved segment is already evicted.
-
-        XCTAssertTrue(buffer.remove(snapshot).isEmpty)
-        XCTAssertTrue(buffer.release(snapshot).isEmpty)
-        XCTAssertEqual(buffer.release(snapshot).map(\.id), snapshot)
-        XCTAssertEqual(buffer.segments.map(\.id), [segments[2].id])
-    }
-
     // MARK: - Policy
 
     func testMaxSegmentsCoversTheBufferDuration() {
@@ -174,5 +86,114 @@ final class LoopBufferTests: XCTestCase {
         XCTAssertEqual(LoopBufferPolicy.maxSegments(bufferDuration: 0, segmentDuration: 60), 1)
         XCTAssertEqual(LoopBufferPolicy.maxSegments(bufferDuration: 900, segmentDuration: 0), 1)
         XCTAssertEqual(LoopBufferPolicy.maxSegments(bufferDuration: -5, segmentDuration: 60), 1)
+    }
+
+    func testALateSegmentGoesToItsPlace() {
+        let segments = makeSegments(4)
+        var buffer = LoopBuffer(maxSegments: 3)
+        buffer.append(segments[1])
+        buffer.append(segments[2])
+        buffer.append(segments[0])
+        XCTAssertEqual(buffer.segments, Array(segments[..<3]))
+        XCTAssertEqual(buffer.append(segments[3]), [segments[0]])
+    }
+
+    // MARK: - The clock
+
+    /// Segments in the order they are recorded in. By the clock, each starts so many seconds after `referenceDate`.
+    private func record(at offsets: TimeInterval...) -> [Segment] {
+        offsets.map { makeSegment(startingAt: $0) }
+    }
+
+    /// Files of an earlier session, as they are found on disk.
+    private func find(at offsets: TimeInterval...) -> [Segment] {
+        offsets.map {
+            let start = referenceDate.addingTimeInterval($0)
+            let name = SegmentNaming.segmentFilename(startTime: start, id: UUID())
+            return Segment(existingFilename: name, startTime: start, isProtected: false)
+        }
+    }
+
+    func testWhatIsRecordedAfterTheClockWasSetBackIsNotEvictedFromAFullLoop() {
+        let segments = record(at: 1000, 1060, 500, 560)
+        var buffer = LoopBuffer(maxSegments: 2)
+        buffer.append(segments[0])
+        buffer.append(segments[1])
+
+        XCTAssertEqual(buffer.append(segments[2]), [segments[0]], "the oldest one, not the one with the earliest time")
+        XCTAssertEqual(buffer.segments, [segments[1], segments[2]])
+        XCTAssertEqual(buffer.append(segments[3]), [segments[1]])
+        XCTAssertEqual(buffer.segments, [segments[2], segments[3]])
+    }
+
+    func testALoopThatShrinksAfterTheClockWasSetBackKeepsTheNewest() {
+        let segments = record(at: 1000, 1060, 500, 560)
+        var buffer = LoopBuffer(maxSegments: 4)
+        segments.forEach { buffer.append($0) }
+
+        XCTAssertEqual(buffer.setMaxSegments(2), [segments[0], segments[1]])
+        XCTAssertEqual(buffer.segments, [segments[2], segments[3]])
+    }
+
+    func testALateSegmentGoesToItsPlaceAlthoughTheClockWasSetBack() {
+        // The clock was set back while the second one was recorded, and its writer is the last to be done.
+        let segments = record(at: 1000, 1060, 500, 560)
+        var buffer = LoopBuffer(maxSegments: 3)
+        for late in [segments[0], segments[2], segments[3]] {
+            XCTAssertTrue(buffer.append(late).isEmpty)
+        }
+
+        XCTAssertEqual(buffer.append(segments[1]), [segments[0]], "not one of those recorded after it")
+        XCTAssertEqual(buffer.segments, Array(segments[1...]))
+    }
+
+    func testALateSegmentTheLoopIsPastIsEvictedWhateverItsTime() {
+        let segments = record(at: 1000, 1060, 500, 560)
+        var buffer = LoopBuffer(maxSegments: 2)
+        buffer.append(segments[2])
+        buffer.append(segments[3])
+
+        XCTAssertEqual(buffer.append(segments[1]), [segments[1]])
+        XCTAssertEqual(buffer.segments, [segments[2], segments[3]])
+    }
+
+    func testTheOrderOfRecordingIsKeptInWhateverOrderTheSegmentsAreFinished() {
+        let clocks: [[TimeInterval]] = [
+            [0, 60, 120, 180, 240], [240, 180, 120, 60, 0], [1000, 1060, 500, 560, 620], [0, 0, 0, 0, 0], [0, 7200, 60, 30, 3600]
+        ]
+        for offsets in clocks {
+            let segments = offsets.map { makeSegment(startingAt: $0) }
+            for finished in [[4, 3, 2, 1, 0], [2, 0, 4, 1, 3], [1, 4, 0, 3, 2], [0, 1, 2, 3, 4]] {
+                var buffer = LoopBuffer(maxSegments: 5)
+                finished.forEach { buffer.append(segments[$0]) }
+                XCTAssertEqual(buffer.segments, segments, "\(offsets), finished in the order \(finished)")
+            }
+        }
+    }
+
+    func testFootageOfAnEarlierSessionComesBeforeAllThatIsRecordedNow() {
+        // The clock was set back since that session, so its files have later times than anything that is recorded.
+        let found = find(at: 5000, 4000)
+        let live = record(at: 60, 0, 30)
+        var buffer = LoopBuffer(maxSegments: 4)
+        buffer.append(live[0])
+        buffer.append(found[0])
+        buffer.append(live[1])
+        buffer.append(found[1])
+        XCTAssertEqual(buffer.segments, [found[1], found[0], live[0], live[1]], "its own order is that of the times")
+
+        XCTAssertEqual(buffer.append(live[2]), [found[1]])
+        XCTAssertEqual(buffer.setMaxSegments(2), [found[0], live[0]])
+        XCTAssertEqual(buffer.segments, [live[1], live[2]])
+    }
+
+    func testFootageOfAnEarlierSessionIsEvictedBeforeWhatIsRecordedNow() {
+        let live = record(at: 0, 60)
+        var buffer = LoopBuffer(maxSegments: 2)
+        live.forEach { buffer.append($0) }
+
+        let found = find(at: 5000)
+        XCTAssertEqual(buffer.append(found[0]), found, "there is no room for it behind the newer ones")
+        XCTAssertEqual(buffer.segments, live)
     }
 }

@@ -308,6 +308,262 @@
         }
       }
     },
+    "error.readFailed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A video file cannot be read right now"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂时无法读取视频文件"
+          }
+        }
+      }
+    },
+    "error.segmentsNotProtected" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some segments are not protected yet"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分片段尚未受到保护"
+          }
+        }
+      }
+    },
+    "error.unreadable" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The video files cannot be played"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "视频文件无法播放"
+          }
+        }
+      }
+    },
+    "footage.delete" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除"
+          }
+        }
+      }
+    },
+    "footage.deleteFailed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The footage could not be deleted. Free up some space and try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "录像未能删除，请清理存储空间后重试"
+          }
+        }
+      }
+    },
+    "footage.deleteMessage" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "It is not in Photos and cannot be restored."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "该录像不在相册中，删除后无法恢复。"
+          }
+        }
+      }
+    },
+    "footage.deleteTitle" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete this footage?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除这些录像？"
+          }
+        }
+      }
+    },
+    "footage.inaccessible" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some footage cannot be read right now"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分录像暂时无法读取"
+          }
+        }
+      }
+    },
+    "footage.incomplete %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Incomplete, segments are missing: %lld clips"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不完整，缺少片段：%lld 个视频"
+          }
+        }
+      }
+    },
+    "footage.keep" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保留"
+          }
+        }
+      }
+    },
+    "footage.recovered %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Footage from an earlier session: %lld segments"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上次未正常结束的录像：%lld 段"
+          }
+        }
+      }
+    },
+    "footage.retry" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retry"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重试"
+          }
+        }
+      }
+    },
+    "footage.saveAnyway" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save Anyway"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仍然保存"
+          }
+        }
+      }
+    },
+    "footage.saving %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saving to Photos: %lld clips"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在保存到相册：%lld 个视频"
+          }
+        }
+      }
+    },
+    "footage.unreadable %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Footage that cannot be played: %lld segments"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法播放的录像：%lld 段"
+          }
+        }
+      }
+    },
+    "footage.waiting %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protected, not in Photos yet: %lld clips"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保护，尚未存入相册：%lld 个视频"
+          }
+        }
+      }
+    },
     "GB free" : {
 
     },
@@ -402,13 +658,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "On collision: saves buffer to Photos, recording continues"
+            "value" : "On collision: protects the buffer, then saves it to Photos; recording continues"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "检测到碰撞时，将缓冲区视频副本保存到相册，录制不中断"
+            "value" : "检测到碰撞时，先保护缓冲区视频，再保存到相册，录制不中断"
           }
         }
       }
@@ -418,7 +674,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Manual save: saves all footage to Photos, clears buffer"
+            "value" : "Manual save: moves all footage out of the buffer and saves it to Photos"
           }
         },
         "zh-Hans" : {
@@ -797,6 +1053,22 @@
         }
       }
     },
+    "status.clipIncomplete" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protected, but a segment is missing"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保护，但缺少片段"
+          }
+        }
+      }
+    },
     "status.collisionNoSegments" : {
       "localizations" : {
         "en" : {
@@ -825,22 +1097,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "碰撞已保存 %lld 段合并视频到相册"
-          }
-        }
-      }
-    },
-    "status.collisionSaveFailed" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Collision save failed"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "碰撞保存失败"
           }
         }
       }
@@ -909,18 +1165,18 @@
         }
       }
     },
-    "status.saveFailed" : {
+    "status.savedPartly %lld" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Save failed"
+            "value" : "Incomplete: saved %lld segments, others are missing or damaged"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "保存失败"
+            "value" : "不完整：已保存 %lld 段，其余片段缺失或损坏"
           }
         }
       }
