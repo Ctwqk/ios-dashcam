@@ -121,10 +121,6 @@ extension ProtectedFootage {
         /// manifest yet, so segments elsewhere may still be the clip's. Trying before `retryAfter` does not postpone that.
         mutating func settle(_ removal: Result<Void, Error>, _ backoff: RetryBackoff, now: Date) {
             if case .success = removal { return settle(true) }
-            postpone(backoff, now: now)
-        }
-
-        private mutating func postpone(_ backoff: RetryBackoff, now: Date) {
             (isSettled, isUnfinished) = (false, true)
             if cleanup.isDue(at: now) { cleanup.failed(backoff, now: now) }
         }
@@ -139,11 +135,9 @@ extension ProtectedFootage {
         /// Whether nothing at all is known of the clip.
         private var isVacant: Bool { isUnfinished && clip.expectedFiles.isEmpty }
 
-        /// Tries again to get on disk what was saved, unless its manifest is back by now. With `hasFailed`, that has just been
-        /// tried in vain: its directory could not be removed.
-        mutating func finish(in store: ProtectedClipStore, _ backoff: RetryBackoff, hasFailed: Bool, now: () -> Date) {
+        /// Tries again to get on disk what was saved, unless its manifest is back by now.
+        mutating func finish(in store: ProtectedClipStore, _ backoff: RetryBackoff, now: () -> Date) {
             guard isUnfinished else { return }
-            if hasFailed { return postpone(backoff, now: now()) }
             let saved = clip.savedFiles.map { clip.directory.appendingPathComponent($0) }
             let removal = Result {
                 if isVacant { try store.removeVacant(clip) } else { try store.remove(saved, from: clip, isGuessed: isGuessed) }

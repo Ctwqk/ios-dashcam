@@ -142,7 +142,7 @@ manifest that says that all is saved is never deleted before its directory is go
 moment, and back if the directory stays, which works on a full disk as well. If it cannot be moved back, it counts where it
 is, and that is tried again whenever the clip is looked at. Nor is a manifest deleted because it cannot be read: it may say
 just that. A delay begins when something fails, however long it took to get there, and until it is over the directory is not
-tried again.
+tried again. Then one attempt is enough to write down what was saved if there is space, even if the directory stays.
 
 **Nothing of an earlier session is saved before it is in order.** That takes the list of deleted segments and the clip's
 directory: deleted segments are removed from the clip, and it gets those its manifest names. While the list cannot be read,

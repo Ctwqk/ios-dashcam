@@ -188,32 +188,15 @@ final class InterruptedCleanupTests: FootageTestCase {
         let files = try writeSegments(3)
         let (id, manifest) = try makeClip(files, unmoved: [files[2]], damage: nil, deleted: [files[1]])
         let directory = protected.appendingPathComponent(id)
-        let (faults, path) = (faults, protected.path)
-        faults.undeletable = Set(names([files[1]]))
-        var fileSystem = makeFileSystem()
-        let write = fileSystem.write
-        fileSystem.write = { data, file in
-            if faults.undeletable.isEmpty {
-                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
-            }
-            try write(data, file)
-        }
-        var footage = ProtectedFootage(
-            store: ProtectedClipStore(directory: protected, fileSystem: fileSystem),
-            backoff: RetryBackoff(base: 30, cap: 1800), incompleteMessage: "incomplete", now: time(0)
-        )
-        let clip = try approvedClip(in: &footage)
-        faults.isDiskFull = true
-        XCTAssertThrowsError(try footage.saved(clip.files, of: clip, unreadable: nil, now: time(0)))
-        XCTAssertEqual(try contents(of: directory), names([files[1]]))
-        XCTAssertEqual(footage.nextRetry, time(30))
-
-        faults.undeletable = []
+        let (removals, path) = (Removals(), protected.path)
+        var footage = try makeUnfinishedClip(files, id, removals)
+        removals.onFailure = { try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path) }
         try block(directory, .permission)
         try assertNothingIsLetGo(&footage, files[2], deleted: [files[1]], now: 29)
         XCTAssertEqual(try contents(of: directory), names([files[1]]))
         try assertNothingIsLetGo(&footage, files[2], deleted: [files[1]], now: 30)
         XCTAssertEqual(try contents(of: directory), [], "the deleted one is gone")
+        XCTAssertEqual(removals.count, 1)
         XCTAssertEqual(footage.nextRetry, time(90))
 
         try unblock(directory, .permission)
@@ -222,6 +205,74 @@ final class InterruptedCleanupTests: FootageTestCase {
         XCTAssertNil(footage.next(now: time(31)))
         XCTAssertEqual(names(try reloaded(id).files), names([files[2]]))
         XCTAssertEqual([footage.recoveredSegments, footage.incompleteClips], [0, 1])
+    }
+
+    /// The disk has space again, but the directory still cannot be removed. One attempt is enough to write down what was saved.
+    func testASavedClipIsWrittenDownAtTheFirstAttemptWithSpace() throws {
+        for retry in Retry.allCases {
+            let files = try writeSegments(3)
+            let (id, _) = try makeClip(files, unmoved: [files[2]], damage: nil, deleted: [files[1]])
+            let directory = protected.appendingPathComponent(id)
+            let removals = Removals()
+            var footage = try makeUnfinishedClip(files, id, removals)
+            faults.isDiskFull = false
+            try block(directory, .permission)
+            try assertNothingIsLetGo(&footage, files[2], deleted: [files[1]], now: 29)
+            XCTAssertEqual(try contents(of: directory), names([files[1]]))
+            XCTAssertEqual(removals.count, 0)
+
+            if retry == .requested { footage.retryNow(now: time(29)) } else { XCTAssertNil(footage.next(now: time(30))) }
+            XCTAssertEqual(try contents(of: directory), [ProtectedClipStore.manifestName])
+            XCTAssertEqual(try manifestEntry("saved", of: id), names([files[0]]))
+            XCTAssertEqual(try ProtectedClipStore(directory: protected).list().finished, [id])
+            XCTAssertLessThanOrEqual(removals.count, 1)
+            XCTAssertNil(footage.condition(of: id))
+            XCTAssertEqual([footage.recoveredSegments, footage.incompleteClips], [1, 0], "the other one is nobody's")
+
+            try unblock(directory, .permission)
+            XCTAssertNil(footage.next(now: time(60)))
+            XCTAssertNil(footage.nextRetry)
+            XCTAssertEqual(try contents(of: loop), [])
+            _ = makeFootage()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+            try cleanUp()
+        }
+    }
+
+    /// Attempts to remove the directory of a clip, or to move its manifest out of it for that.
+    private final class Removals: @unchecked Sendable {
+        var count = 0
+        var onFailure: () throws -> Void = {}
+    }
+
+    /// The first of `files` is saved, but that could not be written down. The second is deleted, and can be removed only now.
+    private func makeUnfinishedClip(_ files: [URL], _ id: String, _ removals: Removals) throws -> ProtectedFootage {
+        faults.undeletable = Set(names([files[1]]))
+        var fileSystem = makeFileSystem()
+        let (move, manifest) = (fileSystem.move, manifest(of: id))
+        fileSystem.move = { file, destination in
+            if file == manifest { removals.count += 1 }
+            try move(file, destination)
+        }
+        fileSystem.removeDirectory = { directory in
+            guard directory.lastPathComponent == id else { return try ClipFileSystem.live.removeDirectory(directory) }
+            removals.count += 1
+            do { try ClipFileSystem.live.removeDirectory(directory) } catch {
+                try removals.onFailure()
+                throw error
+            }
+        }
+        var footage = ProtectedFootage(
+            store: ProtectedClipStore(directory: protected, fileSystem: fileSystem),
+            backoff: RetryBackoff(base: 30, cap: 1800), incompleteMessage: "incomplete", now: time(0)
+        )
+        let clip = try approvedClip(in: &footage)
+        faults.isDiskFull = true
+        XCTAssertThrowsError(try footage.saved(clip.files, of: clip, unreadable: nil, now: time(0)))
+        XCTAssertEqual(try contents(of: protected.appendingPathComponent(id)), names([files[1]]))
+        XCTAssertEqual(footage.nextRetry, time(30))
+        (faults.undeletable, removals.count) = ([], 0)
+        return footage
     }
 
     // MARK: - When a delay begins

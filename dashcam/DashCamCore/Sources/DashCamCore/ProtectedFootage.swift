@@ -313,11 +313,10 @@ public struct ProtectedFootage: Sendable {
         _ = try? store.adoptLooseFiles()
         let isListRead = leftoverDirectory.map { (try? readDeleted(for: $0)) != nil } ?? false
         let (clips, delay) = (store, backoff)
-        let remaining = clips.removeDeleted(except: waiting)
-        for id in entries.keys where !waiting.contains(id) {
-            // One attempt at a time: a directory that has just refused to go is not tried again before its delay is over.
-            entries[id]?.finish(in: clips, delay, hasFailed: remaining.contains(id), now: now)
-        }
+        // One attempt at a time: `finish` knows what was saved, so it alone deals with the directories of these.
+        let unfinished = Set(entries.filter { $0.value.isUnfinished && !waiting.contains($0.key) }.keys)
+        clips.removeDeleted(except: waiting, keepingDirectoriesOf: unfinished)
+        for id in unfinished { entries[id]?.finish(in: clips, delay, now: now) }
         leftovers.removeAll { clips.deleted.contains($0.lastPathComponent) }
         reload(now: now)
         if let directory = leftoverDirectory, isListRead {

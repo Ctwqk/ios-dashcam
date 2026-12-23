@@ -10,6 +10,8 @@ public struct ClipFileSystem: Sendable {
     public var write: @Sendable (_ data: Data, _ file: URL) throws -> Void
     public var read: @Sendable (_ file: URL) throws -> Data
     public var remove: @Sendable (_ file: URL) throws -> Void
+    /// Throws if there is anything in it, and unless it is certainly gone.
+    public var removeDirectory: @Sendable (_ directory: URL) throws -> Void
 
     public init(
         contents: @escaping @Sendable (URL) throws -> [URL] = ClipFileSystem.live.contents,
@@ -17,7 +19,8 @@ public struct ClipFileSystem: Sendable {
         move: @escaping @Sendable (URL, URL) throws -> Void = ClipFileSystem.live.move,
         write: @escaping @Sendable (Data, URL) throws -> Void = ClipFileSystem.live.write,
         read: @escaping @Sendable (URL) throws -> Data = ClipFileSystem.live.read,
-        remove: @escaping @Sendable (URL) throws -> Void = ClipFileSystem.live.remove
+        remove: @escaping @Sendable (URL) throws -> Void = ClipFileSystem.live.remove,
+        removeDirectory: @escaping @Sendable (URL) throws -> Void = ClipFileSystem.live.removeDirectory
     ) {
         self.contents = contents
         self.isDirectory = isDirectory
@@ -25,6 +28,7 @@ public struct ClipFileSystem: Sendable {
         self.write = write
         self.read = read
         self.remove = remove
+        self.removeDirectory = removeDirectory
     }
 
     public static let live = ClipFileSystem(
@@ -44,7 +48,11 @@ public struct ClipFileSystem: Sendable {
         move: { try FileManager.default.moveItem(at: $0, to: $1) },
         write: { try $0.write(to: $1, options: .atomic) },
         read: { try Data(contentsOf: $0) },
-        remove: { try FileManager.default.removeItem(at: $0) }
+        remove: { try FileManager.default.removeItem(at: $0) },
+        removeDirectory: {
+            guard rmdir($0.path) != 0, errno != ENOENT else { return }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     )
 
     /// `nil` only if there certainly is no such file.
@@ -53,12 +61,6 @@ public struct ClipFileSystem: Sendable {
             $0.lastPathComponent == file.lastPathComponent
         }) else { return nil }
         return try read(file)
-    }
-
-    /// `rmdir` refuses a directory that is not empty after all. Throws unless it is certainly gone.
-    func removeDirectory(_ clipDirectory: URL) throws {
-        guard rmdir(clipDirectory.path) != 0, errno != ENOENT else { return }
-        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 
     func removeIfPresent(_ file: URL) throws {

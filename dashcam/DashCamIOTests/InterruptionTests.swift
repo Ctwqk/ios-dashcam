@@ -227,8 +227,10 @@ final class InterruptedCleanupTests: XCTestCase {
         var isFull = false
         var isManifestUnreadable = false
         var undeletable: Set<String> = []
-        /// Called when a manifest is to be written.
-        var onWrite: () throws -> Void = {}
+        /// The clips whose directory was to be removed, or whose manifest was to be moved out of it for that: one per attempt.
+        var removals: [String] = []
+        /// Called when a directory could not be removed.
+        var onFailedRemoval: () throws -> Void = {}
     }
 
     @MainActor
@@ -244,8 +246,12 @@ final class InterruptedCleanupTests: XCTestCase {
                     if url.lastPathComponent == protected { (disk.time, disk.delay) = (disk.time + disk.delay, 0) }
                     return try ClipFileSystem.live.contents(url)
                 },
+                move: { file, destination in
+                    let directory = file.deletingLastPathComponent().lastPathComponent
+                    if file.lastPathComponent == "clip.json" { disk.removals.append(directory) }
+                    try ClipFileSystem.live.move(file, destination)
+                },
                 write: { data, file in
-                    try disk.onWrite()
                     if disk.isFull { throw CocoaError(.fileWriteOutOfSpace) }
                     try ClipFileSystem.live.write(data, file)
                 },
@@ -256,6 +262,13 @@ final class InterruptedCleanupTests: XCTestCase {
                 remove: { file in
                     if disk.undeletable.contains(file.lastPathComponent) { throw CocoaError(.fileWriteNoPermission) }
                     try ClipFileSystem.live.remove(file)
+                },
+                removeDirectory: { directory in
+                    disk.removals.append(directory.lastPathComponent)
+                    do { try ClipFileSystem.live.removeDirectory(directory) } catch {
+                        try disk.onFailedRemoval()
+                        throw error
+                    }
                 }
             ),
             now: { disk.start + disk.time }, inspect: { _ in true },
@@ -385,7 +398,8 @@ final class InterruptedCleanupTests: XCTestCase {
 
         disk.undeletable = []
         try setProtected(true, directories)
-        disk.onWrite = { try self.setProtected(false, directories) }
+        disk.onFailedRemoval = { try self.setProtected(false, directories) }
+        disk.removals = []
         disk.time = 29
         protection.exportPending()
         XCTAssertEqual(videoFiles(in: clip.directory), [clip.names[1]])
@@ -395,8 +409,9 @@ final class InterruptedCleanupTests: XCTestCase {
         XCTAssertEqual(protection.status, FootageStatus(), "it is saved, and the other segment may be its")
         XCTAssertFalse(protection.isIdle)
         XCTAssertTrue(FileManager.default.fileExists(atPath: clip.directory.path))
+        XCTAssertEqual(disk.removals, [clip.directory.lastPathComponent])
 
-        disk.onWrite = {}
+        disk.onFailedRemoval = {}
         try setProtected(false, directories)
         disk.isFull = false
         try clip.content.write(to: clip.manifest)
@@ -404,6 +419,47 @@ final class InterruptedCleanupTests: XCTestCase {
         protection.exportPending()
         XCTAssertEqual(protection.status, FootageStatus(incompleteClips: 1))
         XCTAssertEqual(try protectedNames(directories), [clip.names[2]])
+    }
+
+    /// The disk has space again, but the directory still cannot be removed. The timer, or one tap on Retry, is enough to write
+    /// down what was saved.
+    @MainActor
+    func testASavedClipIsWrittenDownAtTheFirstAttemptWithSpace() async throws {
+        for isRequested in [true, false] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let clip = try makeClip(in: directories)
+            let disk = Disk()
+            disk.undeletable = [clip.names[1]]
+            let protection = launch(directories, disk) { _ in disk.isFull = true }
+            protection.saveIncomplete()
+            await waitUntil { protection.savedCount == 1 && !protection.status.isExporting }
+
+            (disk.undeletable, disk.isFull, disk.removals) = ([], false, [])
+            try setProtected(true, directories)
+            defer { try? setProtected(false, directories) }
+            disk.time = 29.9
+            protection.exportPending()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: clip.manifest.path))
+            XCTAssertEqual(disk.removals, [])
+            if isRequested {
+                protection.retryExports()
+            } else {
+                disk.time = 30
+                await waitUntil { protection.status.recoveredSegments == 1 }
+            }
+            let manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: clip.manifest)) as? [String: Any]
+            XCTAssertEqual(manifest?["saved"] as? [String], [clip.names[0]])
+            XCTAssertEqual(videoFiles(in: clip.directory), [])
+            XCTAssertLessThanOrEqual(disk.removals.filter { $0 == clip.directory.lastPathComponent }.count, 1)
+            XCTAssertEqual([protection.status.recoveredSegments, protection.status.incompleteClips], [1, 0])
+
+            // The other segment is a clip of its own now, with its own delay.
+            try setProtected(false, directories)
+            disk.time = 120
+            protection.exportPending()
+            try assertIsRecovered(protection, [clip.names[2]], directories)
+        }
     }
 
     /// It takes two seconds to look through the disk before a directory cannot be removed: an empty one when the app is

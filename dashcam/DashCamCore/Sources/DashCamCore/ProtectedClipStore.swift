@@ -101,7 +101,7 @@ public struct ProtectedClipStore: Sendable {
         removeStaleManifests()
         for clipDirectory in (try? clipDirectories().readable) ?? [] {
             // Not readable: leave it alone, the next launch looks again.
-            _ = try? removeLeftovers(in: clipDirectory)
+            try? removeLeftovers(in: clipDirectory)
         }
     }
 
@@ -233,15 +233,15 @@ public struct ProtectedClipStore: Sendable {
     }
 
     /// Deletes what the user had deleted, but an earlier version moved into a clip all the same. The clip's manifest says
-    /// first that it is missing. What does not work now can be tried again. The clips in `excluded` are left alone.
-    /// Returns those of which nothing else was left, but whose directories could not be removed just now.
-    func removeDeleted(except excluded: Set<String> = []) -> Set<String> {
-        guard !deleted.isEmpty else { return [] }
-        var remaining: Set<String> = []
-        for clipDirectory in (try? clipDirectories().readable) ?? [] where !excluded.contains(clipDirectory.lastPathComponent) {
-            if (try? removeDeleted(from: clipDirectory)) == false { remaining.insert(clipDirectory.lastPathComponent) }
+    /// first that it is missing. What does not work now can be tried again. The clips in `excluded` are left alone. Those in
+    /// `unfinished` keep their directories, even if nothing else is left: the caller is about to clear them away.
+    func removeDeleted(except excluded: Set<String> = [], keepingDirectoriesOf unfinished: Set<String> = []) {
+        guard !deleted.isEmpty else { return }
+        for clipDirectory in (try? clipDirectories().readable) ?? [] {
+            let id = clipDirectory.lastPathComponent
+            guard !excluded.contains(id), (try? removeDeletedFiles(from: clipDirectory)) == true else { continue }
+            if !unfinished.contains(id) { try? removeLeftovers(in: clipDirectory) }
         }
-        return remaining
     }
 
     /// The deleted segments whose files are still in the store, or that a manifest does not list as missing yet. All of them
@@ -278,8 +278,8 @@ public struct ProtectedClipStore: Sendable {
         try videoFiles(in: clipDirectory).filter { !deleted.contains($0.lastPathComponent) }
     }
 
-    /// Returns `false` if it has tried in vain to remove the directory.
-    private func removeDeleted(from clipDirectory: URL) throws -> Bool {
+    /// Returns whether there were any, so that the directory may be empty now.
+    private func removeDeletedFiles(from clipDirectory: URL) throws -> Bool {
         let record = try readManifest(in: clipDirectory)
         if let manifest = record.manifest, !manifest.unsettled.isDisjoint(with: deleted),
            var clip = try load(clipDirectory, record) {
@@ -287,9 +287,8 @@ public struct ProtectedClipStore: Sendable {
             try? write(clip)
         }
         let files = try fileSystem.contents(clipDirectory).filter { deleted.contains($0.lastPathComponent) }
-        guard !files.isEmpty else { return true }
         for file in files { try? fileSystem.remove(file) }
-        return try removeLeftovers(in: clipDirectory)
+        return !files.isEmpty
     }
 
     /// Returns the files that could not be moved, but may be another time.
@@ -387,16 +386,14 @@ public struct ProtectedClipStore: Sendable {
     }
 
     /// Finishes `remove(_:from:)`, and removes the directory if there is nothing in it that `list()` would find. If that does
-    /// not work, a manifest stays, too: without it, nobody would know any more that nothing is missing. Returns `false` if it
-    /// has tried in vain to remove the directory.
-    private func removeLeftovers(in clipDirectory: URL) throws -> Bool {
+    /// not work, a manifest stays, too: without it, nobody would know any more that nothing is missing.
+    private func removeLeftovers(in clipDirectory: URL) throws {
         let record = try readManifest(in: clipDirectory)
         for name in record.manifest?.saved ?? [] {
             try fileSystem.removeIfPresent(clipDirectory.appendingPathComponent(name))
         }
-        guard try load(clipDirectory, record) == nil, try holdsNoFootage(clipDirectory) else { return true }
-        if record.manifest != nil { return removeFinished(clipDirectory) }
-        return (try? fileSystem.removeDirectory(clipDirectory)) != nil
+        guard try load(clipDirectory, record) == nil, try holdsNoFootage(clipDirectory) else { return }
+        if record.manifest != nil { removeFinished(clipDirectory) } else { try fileSystem.removeDirectory(clipDirectory) }
     }
 
     /// Whether there is a manifest that says that nothing is left to save.
@@ -419,21 +416,18 @@ public struct ProtectedClipStore: Sendable {
     ///
     /// The manifest is not deleted before the directory is gone: on a full disk it could not be written again. Until then it is
     /// next to the directory. Moving it takes no space, but the same permission as removing the directory.
-    /// Returns `false` if it has tried that in vain.
-    @discardableResult
-    private func removeFinished(_ clipDirectory: URL) -> Bool {
+    private func removeFinished(_ clipDirectory: URL) {
         // There may be hidden files.
-        guard (try? fileManager.contentsOfDirectory(atPath: clipDirectory.path)) == [Self.manifestName] else { return true }
+        guard (try? fileManager.contentsOfDirectory(atPath: clipDirectory.path)) == [Self.manifestName] else { return }
         let manifest = clipDirectory.appendingPathComponent(Self.manifestName)
         let aside = aside(clipDirectory)
-        guard (try? fileSystem.move(manifest, aside)) != nil else { return false }
+        guard (try? fileSystem.move(manifest, aside)) != nil else { return }
         guard (try? fileSystem.removeDirectory(clipDirectory)) != nil else {
             // If this fails, too, `readAside(_:)` tries it again.
             try? fileSystem.move(aside, manifest)
-            return false
+            return
         }
         try? fileSystem.remove(aside)
-        return true
     }
 
     /// The manifest if it is still next to its directory: the app was killed, or `removeFinished(_:)` could not move it back.
