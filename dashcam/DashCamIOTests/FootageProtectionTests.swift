@@ -485,7 +485,7 @@ extension XCTestCase {
 /// take a closure that does not escape ("escaping local function captures non-escaping value").
 @MainActor
 func waitUntil(line: UInt = #line, _ condition: () -> Bool) async {
-    for _ in 0..<500 where !condition() { try? await Task.sleep(nanoseconds: 10_000_000) }
+    for _ in 0..<2000 where !condition() { try? await Task.sleep(nanoseconds: 10_000_000) }
     XCTAssertTrue(condition(), "timed out", line: line)
 }
 

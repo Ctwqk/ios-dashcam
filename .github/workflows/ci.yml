@@ -1,7 +1,9 @@
 name: CI
 
+# A branch that has a pull request is built for that; building each push to it as well would do the same work twice.
 on:
   push:
+    branches: [main]
   pull_request:
 
 concurrency:
