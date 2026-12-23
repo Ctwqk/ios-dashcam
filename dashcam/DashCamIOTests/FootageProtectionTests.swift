@@ -347,6 +347,53 @@ final class FootageProtectionTests: XCTestCase {
     }
 }
 
+// MARK: - A directory without a manifest
+
+extension FootageProtectionTests {
+    /// What is done to get rid of the directory of a clip while `isBlocked` keeps anything from leaving or entering its parent.
+    private final class Attempts: @unchecked Sendable {
+        var (made, isBlocked) = ([String](), true)
+    }
+
+    /// The manifest of a closed clip is gone when the writer says that its only segment was empty, and the directory cannot be
+    /// removed. That is tried once, even if it would work right after that: the directory gets a manifest, and stays for now.
+    @MainActor
+    func testADirectoryWithoutAManifestIsNotRemovedTwiceAtOnce() async throws {
+        for isRestoredAtOnce in [true, false] {
+            let directories = try FootageDirectories()
+            defer { directories.remove() }
+            let attempts = Attempts()
+            let protection = FileProtectionManager(
+                directory: directories.protected, exportDirectory: directories.exports,
+                fileSystem: ClipFileSystem(move: { file, destination in
+                    if file.lastPathComponent == "clip.json" { attempts.made.append("move") }
+                    guard file.lastPathComponent != "clip.json" || !attempts.isBlocked else { throw POSIXError(.EACCES) }
+                    try ClipFileSystem.live.move(file, destination)
+                }, removeDirectory: { directory in
+                    attempts.made.append("rmdir")
+                    guard attempts.isBlocked else { return try ClipFileSystem.live.removeDirectory(directory) }
+                    attempts.isBlocked = !isRestoredAtOnce
+                    throw POSIXError(.EACCES)
+                }),
+                inspect: { _ in true }, saveToPhotos: { _, _, _ in }
+            )
+            let loop = LoopBufferManager(config: DashcamConfig(), directory: directories.segments)
+            let segment = Segment()
+            loop.handle(.started(segment))
+            loop.beginClip(.manual, location: nil, in: protection)
+            loop.endClip(.manual)
+            let clip = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: directories.protected.path).first)
+            let directory = directories.protected.appendingPathComponent(clip)
+            try FileManager.default.removeItem(at: directory.appendingPathComponent("clip.json"))
+            loop.handle(.empty(segment))
+            XCTAssertEqual(attempts.made, ["rmdir"], "one attempt, and nothing else that takes the same permission")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["clip.json"])
+            XCTAssertEqual(protection.status, FootageStatus(), "it is on record that nothing is left of the clip")
+            XCTAssertTrue(protection.isIdle)
+        }
+    }
+}
+
 // MARK: - Shared with the other tests
 
 /// The app's directories, somewhere temporary.

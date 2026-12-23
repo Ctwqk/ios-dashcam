@@ -423,3 +423,62 @@ extension InterruptedCleanupTests {
         }
     }
 }
+
+// MARK: - A directory without a manifest
+
+extension InterruptedCleanupTests {
+    /// What is done to get rid of the directory of a clip while `isBlocked` keeps anything from leaving or entering its parent.
+    private final class Attempts: @unchecked Sendable {
+        var made: [String] = []
+        var isBlocked = true
+        var isRestoredAtOnce = false
+    }
+
+    /// The directory of a closed clip has no manifest: it is gone (`isLost`), or could not be written in the first place. Then
+    /// the only segment turns out to be empty while the directory cannot be removed. That is tried once, even if it would work
+    /// right after that: the directory gets a manifest that says that nothing is left, and stays for the time being.
+    func testADirectoryWithoutAManifestIsNotRemovedTwiceAtOnce() throws {
+        for (isLost, isRestoredAtOnce) in [(true, true), (true, false), (false, true), (false, false)] {
+            let attempts = Attempts()
+            var footage = makeFootage(attempts)
+            faults.isDiskFull = !isLost
+            let id = try XCTUnwrap(footage.protect(
+                [.awaited(recording("seg_late.mov"))], metadata: metadata(), location: nil, now: time(0)
+            ))
+            let directory = protected.appendingPathComponent(id)
+            if isLost { try damageManifest(of: id, nil) }
+            XCTAssertEqual(try contents(of: directory), [])
+
+            (faults.isDiskFull, attempts.made, attempts.isRestoredAtOnce) = (false, [], isRestoredAtOnce)
+            XCTAssertTrue(footage.add([.empty("seg_late.mov")], to: id, now: time(0)))
+            XCTAssertEqual(attempts.made, ["rmdir"], "one attempt, and nothing else that takes the same permission")
+            XCTAssertEqual(attempts.isBlocked, !isRestoredAtOnce)
+            XCTAssertEqual(try contents(of: directory), [ProtectedClipStore.manifestName])
+            XCTAssertEqual(try ProtectedClipStore(directory: protected).list().finished, [id])
+            XCTAssertNil(footage.condition(of: id), "it is on record that nothing is left")
+            XCTAssertNil(footage.nextRetry)
+            try cleanUp()
+        }
+    }
+
+    private func makeFootage(_ attempts: Attempts) -> ProtectedFootage {
+        var fileSystem = makeFileSystem()
+        let move = fileSystem.move
+        fileSystem.move = { file, destination in
+            guard file.lastPathComponent == ProtectedClipStore.manifestName else { return try move(file, destination) }
+            attempts.made.append("move")
+            if attempts.isBlocked { throw POSIXError(.EACCES) }
+            try move(file, destination)
+        }
+        fileSystem.removeDirectory = { directory in
+            attempts.made.append("rmdir")
+            guard attempts.isBlocked else { return try ClipFileSystem.live.removeDirectory(directory) }
+            attempts.isBlocked = !attempts.isRestoredAtOnce
+            throw POSIXError(.EACCES)
+        }
+        return ProtectedFootage(
+            store: ProtectedClipStore(directory: protected, fileSystem: fileSystem),
+            backoff: RetryBackoff(base: 30, cap: 1800), incompleteMessage: "incomplete", now: time(0)
+        )
+    }
+}

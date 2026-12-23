@@ -332,11 +332,13 @@ public struct ProtectedClipStore: Sendable {
     /// never deleted before its directory is gone: on a full disk nothing else would tell later what the clip was.
     private func dropped(_ clip: ProtectedClip) -> ProtectResult {
         var isRecorded = (try? hasFinishedManifest(clip.directory)) == true
-        if !isRecorded {
-            // Without a manifest, a directory with nothing in it needs no space to go.
-            if hasNoManifest(clip.directory) { try? fileSystem.removeDirectory(clip.directory) }
-            isRecorded = (try? fileSystem.exists(clip.directory)) != false && (try? write(clip)) != nil
+        if !isRecorded, hasNoManifest(clip.directory) {
+            // Without a manifest, a directory with nothing in it needs no space to go. If it stays, that is not tried again now.
+            let isRemoved = (try? fileSystem.removeDirectory(clip.directory)) != nil
+            isRecorded = isRemoved || (try? write(clip)) != nil || (try? fileSystem.exists(clip.directory)) == false
+            return ProtectResult(clip: clip, unmoved: [], isRecorded: isRecorded)
         }
+        if !isRecorded { isRecorded = (try? fileSystem.exists(clip.directory)) != false && (try? write(clip)) != nil }
         removeFinished(clip.directory)
         isRecorded = isRecorded || (try? fileSystem.exists(clip.directory)) == false
         return ProtectResult(clip: clip, unmoved: [], isRecorded: isRecorded)
