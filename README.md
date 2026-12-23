@@ -118,8 +118,15 @@ nothing awaited, pending or missing is saved without asking. If the app is kille
 the clip is found, but the user decides about it, even if only a damaged manifest is left of it. A writer gets 120
 seconds to finish a segment; after that the clip ends without it, and the next collision can be handled.
 
-**File names tell the order.** `seg_20260319_142355123Z_AB12CD34.mov` starts with the time in UTC, to the millisecond,
-so the order is known even without a manifest, across time zones, and if a slow writer finishes last. Names of earlier
+**The order of recording is counted, not read off the clock.** Each segment gets the next number of `RecordingSequence`
+when it starts, before its writer has anything to say. The loop, what falls off it, what a stuck writer or a gap is older
+than, where a clip ends and the order of its segments all go by that number. So if the clock is set back while
+recording, by the network or by the user, the segments recorded from then on are still the newest ones, and a late
+writer still gets its place. The numbers are not written to disk: the count starts again with each launch, and footage
+of an earlier session never gets into the loop.
+
+**File names tell the order when nothing else is left.** `seg_20260319_142355123Z_AB12CD34.mov` starts with the time in
+UTC, to the millisecond, so the order is known even without a manifest, across time zones, and if a slow writer finishes last. Names of earlier
 versions are in local time, which jumps at time zone borders and when daylight saving time ends, so without a manifest
 they never tell: those segments are saved to Photos one by one instead of being merged. So are segments whose name is
 later than the last change of the file, because then the clock was set back.
@@ -190,8 +197,8 @@ contains the original author's team ID). The camera, motion sensors and GPS only
 
 ## Tests
 
-The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 263 XCTest cases).
-Another 67 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
+The decision logic lives in the `dashcam/DashCamCore` Swift package (Foundation only, 276 XCTest cases).
+Another 74 simulator tests exercise the production media and interruption adapters with generated samples and notifications.
 
 ```bash
 make test-core        # swift test on the macOS host (also works on Linux: cd dashcam/DashCamCore && swift test)
@@ -201,7 +208,8 @@ make lint             # SwiftLint (config in .swiftlint.yml)
 make screenshots      # build, launch in a simulator, write build/screenshots/*.png
 ```
 
-What the tests cover: loop-buffer eviction order and limits; collision threshold, de-duplication of one impact sampled
+What the tests cover: loop-buffer eviction order and limits, also when the clock is set back while recording, when a
+writer is late, and with footage of an earlier session; collision threshold, de-duplication of one impact sampled
 at 50 Hz, and the debounce window; storage quota maths (how many segments to drop for a given shortfall); protecting,
 recovering and removing clips on disk, also when files cannot be moved, manifests cannot be written or are lost,
 directories cannot be read (also only for a moment), or the app is killed in between; segments that are missing, late or
@@ -211,7 +219,8 @@ sensors stop during a pause; export order, retry delays and what waits for the u
 parsing and rejection of foreign files; configuration persistence and range validation; encoder bit-rate based size
 estimates; thermal frame-rate throttling; clip metadata; out-of-order and stuck writers, and stop barriers.
 The simulator adapter tests verify playable H.264 output, a two-segment passthrough merge, rejection of corrupt input,
-an unfinished segment that is still playable, protecting out of the loop (full, shrinking), clips whose impact segment
+an unfinished segment that is still playable, protecting out of the loop (full, shrinking), the loop and its clips
+after the clock was set back, clips whose impact segment
 cannot be moved, failed, or comes after the timeout, after its clip was deleted or after the loop was discarded, segments
 that are empty and ones that
 cannot be found, segments in an uncertain order, partial saves that say so, recovery at launch, failed saves that keep
@@ -274,8 +283,9 @@ docs/              screenshots captured by CI
   and may give upside-down footage (untested).
 - The camera session keeps running after recording stops (the preview stays live).
 - The interruption banner texts ("App in background", ...) are not localized yet.
-- The recording order relies on the phone's clock. If that is set back while recording, segments may be merged in the wrong
-  order.
+- Without a manifest, the recording order relies on the phone's clock. If that was set back while recording, segments
+  that are found at the next launch may be merged in the wrong order. A clip with its manifest, and the loop while the app
+  runs, do not depend on the clock.
 - Released under the [MIT License](LICENSE).
 
 ## What has and has not been verified
@@ -284,14 +294,16 @@ Verified in CI on a `macos-latest` runner (Xcode 26.6, iOS 26.5 Simulator), with
 the retries:
 
 - the app builds for the iOS Simulator with code signing disabled;
-- the then 257 `DashCamCore` tests pass, both with `swift test` on the macOS host and with `xcodebuild test` in an iOS
+- the then 263 `DashCamCore` tests pass, both with `swift test` on the macOS host and with `xcodebuild test` in an iOS
   Simulator (they also pass with Swift 6.3 on Linux);
-- all 67 simulator adapter tests pass, including generated video writing and merging;
+- all of the then 67 simulator adapter tests pass, including generated video writing and merging. A second run of the
+  same commit on a cold runner gave up on the first export after 5 seconds; the tests wait up to 20 seconds now;
 - SwiftLint reports no violations;
 - the app installs and launches in the simulator and renders the HUD and the Settings sheet (screenshots above).
 
-The six core tests added since then, about saved files that cannot be deleted while more of their clip is left, have
-only run on Linux so far. Nothing has been tried with a real crash on a real iPhone.
+The 13 core tests and 7 simulator tests added since then, about a clock that is set back while recording, have only run
+on Linux so far, the latter against stand-ins for Apple's frameworks. Nothing has been tried with a real crash on a real
+iPhone.
 
 **Not verified on hardware.** Neither CI nor this review had an iPhone. Live camera/audio capture, HEVC encoding,
 saving to Photos, accelerometer-based detection, GPS, thermal throttling and real background behavior have not been
