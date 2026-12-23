@@ -23,9 +23,12 @@ public struct LoopBuffer: Equatable, Sendable {
 
     /// Adds a finished segment and evicts the oldest ones beyond the limit. It is the newest one, unless finishing it took
     /// so long that later ones came first; then it goes to its place among them.
+    ///
+    /// Which one is older is a matter of `Segment.isRecorded(before:)`, never of the start times: after the clock was set
+    /// back, the segments that are recorded have earlier times than the ones in here, and are the newest all the same.
     @discardableResult
     public mutating func append(_ segment: Segment) -> [Segment] {
-        let index = segments.lastIndex { $0.startTime <= segment.startTime }.map { $0 + 1 } ?? 0
+        let index = segments.lastIndex { !segment.isRecorded(before: $0) }.map { $0 + 1 } ?? 0
         segments.insert(segment, at: index)
         return evictOverflow()
     }

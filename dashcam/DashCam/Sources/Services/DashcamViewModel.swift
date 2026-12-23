@@ -372,9 +372,9 @@ final class DashcamViewModel: ObservableObject {
             guard let self, self.isHandlingCollision, self.collisionGeneration == generation else { return }
 
             // Also if the writer fails or gets stuck: the clip then lacks a segment, and says so.
-            self.segmentRecorder.finishCurrentSegmentAndContinue { [weak self] rotationDate in
+            self.segmentRecorder.finishCurrentSegmentAndContinue { [weak self] rotation in
                 guard let self, self.collisionGeneration == generation else { return }
-                self.finishCollision(through: rotationDate)
+                self.finishCollision(through: rotation)
             }
         }
 
@@ -385,8 +385,8 @@ final class DashcamViewModel: ObservableObject {
 
     /// The impact segment is in the clip, or is not going to come soon: starts saving the clip if it is complete. From here
     /// on the next collision can be handled.
-    private func finishCollision(through date: Date = .distantFuture) {
-        if let clip = loopBuffer.endClip(.collision, through: date) {
+    private func finishCollision(through end: UInt64 = .max) {
+        if let clip = loopBuffer.endClip(.collision, through: end) {
             showStatus(NSLocalizedString(statusKey(of: clip, ifComplete: "status.collisionSaving"), comment: ""))
         } else {
             showStatus(NSLocalizedString("status.collisionNoSegments", comment: ""))

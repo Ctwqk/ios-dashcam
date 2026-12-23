@@ -95,19 +95,20 @@ final class SegmentRecorder: ObservableObject {
 
     /// Force-finishes the current segment and continues recording.
     /// The finished segment is delivered via delegate; a new segment starts immediately.
-    /// `completion` is called on the main queue once all segments started before the date it gets are delivered, or have
-    /// timed out.
-    func finishCurrentSegmentAndContinue(completion: @escaping (Date) -> Void) {
+    /// `completion` is called on the main queue once all segments started so far are delivered, or have timed out. It gets
+    /// a number of `RecordingSequence` that is greater than the `sequence` of each of them, and less than that of the new one.
+    /// The time would not do: if the clock was set back since they started, it is earlier than their start times.
+    func finishCurrentSegmentAndContinue(completion: @escaping (UInt64) -> Void) {
         segmentTimer?.invalidate()
         segmentTimer = nil
 
         cameraManager.bufferQueue.async { [weak self] in
             guard let self else { return }
-            let date = Date()
+            let end = RecordingSequence.next()
             // An interruption may have stopped the writer during the impact delay.
             if self.acceptingFrames { self.rotateWriter() }
             self.finalizations.barrier {
-                DispatchQueue.main.async { completion(date) }
+                DispatchQueue.main.async { completion(end) }
             }
         }
     }
@@ -146,6 +147,7 @@ final class SegmentRecorder: ObservableObject {
     // MARK: - Writer management (must be called on bufferQueue)
 
     private func createNewWriter() {
+        // Its place in the order of recording is settled here, and not when its writer is done, which may be after the next.
         let segment = Segment()
         let dir = LoopBufferManager.segmentsDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

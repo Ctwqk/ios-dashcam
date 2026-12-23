@@ -88,8 +88,8 @@ final class NamingAndMetadataTests: XCTestCase {
     }
 
     func testSegmentIsCodable() throws {
-        var segment = makeSegment(startingAt: 0)
-        segment.isProtected = true
+        var segment = Segment(existingFilename: "seg_20260319_142355_AB12CD34.mov", startTime: referenceDate, isProtected: true)
+        segment.endTime = referenceDate.addingTimeInterval(60)
         let data = try JSONEncoder().encode(segment)
         XCTAssertEqual(try JSONDecoder().decode(Segment.self, from: data), segment)
     }

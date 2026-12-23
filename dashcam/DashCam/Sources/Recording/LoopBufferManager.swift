@@ -33,6 +33,9 @@ enum SegmentEvent {
 /// user has deleted is gone at once, or else on a list on disk (`SegmentTombstones`), so that it does not come back at the
 /// next launch. Segments of an earlier session are not touched here: they are recovered by `FileProtectionManager` before
 /// recording starts.
+///
+/// What came first is told by `Segment.sequence`, which each segment gets when it starts, and never by the clock: that may
+/// be set back while recording, and the segments after that are the newest ones although their times are the earliest.
 final class LoopBufferManager: ObservableObject {
     static var segmentsDirectory: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -55,7 +58,8 @@ final class LoopBufferManager: ObservableObject {
     private var lost: [Segment] = []
     /// Set from the failure of a writer until the next one starts: nothing is being recorded.
     private var gap: Segment?
-    private var newestFinished = Date.distantPast
+    /// The `sequence` of the latest segment that was finished.
+    private var newestFinished = RecordingSequence.earlierSession
     /// Segments that nobody wants any more although their writers are not done, by file name: the user has discarded them, or
     /// the loop has moved on past them. They are not `unfinished` any more, so that no clip can wait for them. When the
     /// writer is done after all, they are deleted instead of getting back into the loop.
@@ -141,21 +145,21 @@ final class LoopBufferManager: ObservableObject {
     }
 
     private func addSegment(_ segment: Segment) {
-        newestFinished = max(newestFinished, segment.startTime)
-        if let gap, gap.startTime < segment.startTime { self.gap = nil }
+        newestFinished = max(newestFinished, segment.sequence)
+        if let gap, gap.isRecorded(before: segment) { self.gap = nil }
         guard !resolveClaim(on: segment, as: .file(url(for: segment))) else { return }
         evict(buffer.append(segment))
-        moveToOpenClip(through: segment.startTime)
+        moveToOpenClip(through: segment.sequence)
         publish()
     }
 
     private func loseSegment(_ segment: Segment) {
         // The failure of a writer may be reported only after the next one has started.
-        let isLatest = segment.startTime > newestFinished && !unfinished.contains { $0.startTime > segment.startTime }
+        let isLatest = segment.sequence > newestFinished && !unfinished.contains { segment.isRecorded(before: $0) }
         if isLatest { gap = gap ?? segment }
         guard !resolveClaim(on: segment, as: .lost(segment.filename)) else { return }
         // While the disk is full, one writer after the other fails.
-        if let last = lost.last, last.startTime > newestFinished { return }
+        if let last = lost.last, last.sequence > newestFinished { return }
         lost.append(segment)
     }
 
@@ -214,18 +218,19 @@ final class LoopBufferManager: ObservableObject {
         guard openClip == nil else { return }
         openClip = OpenClip(trigger: trigger, location: location, protection: protection)
         if let gap, !lost.contains(gap) { lost.append(gap) }
-        moveToOpenClip(through: .distantFuture)
+        moveToOpenClip(through: .max)
         publish()
     }
 
     /// Closes the clip begun for `trigger` and lets it be saved. Returns its id, or `nil` if no such clip is open or
     /// there was no footage for it.
     ///
-    /// Segments started until `date` belong to it. If one of them is not finished yet, it joins the clip whenever it is.
+    /// Segments started until `end` belong to it, which is a number of `RecordingSequence` as their `sequence` is: that of the
+    /// last one, or one taken after it started. If one of them is not finished yet, it joins the clip whenever it is.
     @discardableResult
-    func endClip(_ trigger: ClipMetadata.Trigger, through date: Date = .distantFuture) -> String? {
+    func endClip(_ trigger: ClipMetadata.Trigger, through end: UInt64 = .max) -> String? {
         guard openClip?.trigger == trigger else { return nil }
-        moveToOpenClip(through: date)
+        moveToOpenClip(through: end)
         defer { openClip = nil }
         guard let clip = openClip, let id = clip.id else { return nil }
         clip.protection.release(id)
@@ -234,22 +239,22 @@ final class LoopBufferManager: ObservableObject {
 
     // MARK: - Private
 
-    /// Hands everything over to the open clip: the finished segments, and what is known about others started until `date`.
+    /// Hands everything over to the open clip: the finished segments, and what is known about others started until `end`.
     /// Files that cannot be moved right now are its business as well: `ProtectedFootage` keeps track of them, and the
     /// loop cannot delete what it does not know.
-    private func moveToOpenClip(through date: Date) {
+    private func moveToOpenClip(through end: UInt64) {
         guard let clip = openClip else { return }
         // A segment keeps its claim if its clip is deleted, so it cannot get into another one, either.
         let awaited = unfinished.filter {
-            $0.startTime <= date && claims[$0.filename] == nil && !unwanted.contains($0.filename)
+            $0.sequence <= end && claims[$0.filename] == nil && !unwanted.contains($0.filename)
         }
-        let missing = lost.filter { $0.startTime <= date }
-        lost.removeAll { $0.startTime <= date }
+        let missing = lost.filter { $0.sequence <= end }
+        lost.removeAll { $0.sequence <= end }
 
         var parts = buffer.removeAll().map { (segment: $0, part: ClipPart.file(url(for: $0))) }
         parts += awaited.map { ($0, .awaited(url(for: $0))) }
         parts += missing.map { ($0, .lost($0.filename)) }
-        parts.sort { $0.segment.startTime < $1.segment.startTime }
+        parts.sort { $0.segment.isRecorded(before: $1.segment) }
         guard let metadata = ClipMetadata.make(trigger: clip.trigger, segments: parts.map(\.segment)) else { return }
 
         if clip.id.map({ clip.protection.add(parts.map(\.part), to: $0) }) != true {
@@ -280,8 +285,8 @@ final class LoopBufferManager: ObservableObject {
     private func evict(_ evicted: [Segment]) {
         guard !evicted.isEmpty else { return }
         if let oldest = buffer.segments.first {
-            lost.removeAll { $0.startTime < oldest.startTime }
-            giveUp { $0.startTime < oldest.startTime }
+            lost.removeAll { $0.isRecorded(before: oldest) }
+            giveUp { $0.isRecorded(before: oldest) }
         }
         delete(evicted)
     }
