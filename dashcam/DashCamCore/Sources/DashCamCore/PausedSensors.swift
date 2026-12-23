@@ -1,7 +1,7 @@
 import Foundation
 
 /// Runs `work` on the main thread after `delay` seconds. Tests pass one that only records what was asked for.
-public typealias Scheduler = (_ delay: TimeInterval, _ work: @escaping () -> Void) -> Void
+public typealias DelayScheduler = (_ delay: TimeInterval, _ work: @escaping () -> Void) -> Void
 
 /// Decides when GPS and motion sensing stop although the user did not stop recording. They keep running during a short
 /// pause (a phone call), but must not drain the battery all night.
@@ -11,12 +11,12 @@ public typealias Scheduler = (_ delay: TimeInterval, _ work: @escaping () -> Voi
 public final class PausedSensors {
     public static let timeout: TimeInterval = 10 * 60
 
-    private let schedule: Scheduler
+    private let schedule: DelayScheduler
     private let stopSensors: () -> Void
     private var isRecording = false
     private var generation = 0
 
-    public init(schedule: @escaping Scheduler, stopSensors: @escaping () -> Void) {
+    public init(schedule: @escaping DelayScheduler, stopSensors: @escaping () -> Void) {
         self.schedule = schedule
         self.stopSensors = stopSensors
     }

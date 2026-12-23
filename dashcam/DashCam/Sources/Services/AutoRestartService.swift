@@ -22,7 +22,7 @@ final class AutoRestartService: ObservableObject {
     private let notificationCenter: NotificationCenter
     private let applicationIsActive: () -> Bool
     private let now: () -> Date
-    private let schedule: Scheduler
+    private let schedule: DelayScheduler
     private let recoveryDelay: TimeInterval
     /// Wait longer after each runtime error in a row, so a persistent fault does not restart the camera every second.
     private let runtimeBackoff: RetryBackoff
@@ -37,7 +37,7 @@ final class AutoRestartService: ObservableObject {
         recoveryDelay: TimeInterval = 0.5,
         runtimeBackoff: RetryBackoff = RetryBackoff(base: 1, cap: 60),
         now: @escaping () -> Date = { Date() },
-        schedule: @escaping Scheduler = { delay, work in
+        schedule: @escaping DelayScheduler = { delay, work in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { work() }
         },
         applicationIsActive: @escaping () -> Bool = { UIApplication.shared.applicationState == .active }
